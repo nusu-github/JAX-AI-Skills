@@ -1,6 +1,6 @@
-# Post-Transformers-v5 Interop: Safetensors, Native JAX Models, `torchax`, & Keras 3
+# Post-Transformers-v5 Interop: Safetensors, Native JAX, `TorchTPU`, `torchax`, & Keras 3
 
-In **December 2025**, Hugging Face `transformers` v5 removed all `Flax*` (`FlaxAutoModel`, `FlaxPreTrainedModel`, etc.) and `TF*` classes. Choose one of the active 2026 paths below depending on whether you want pure JAX execution, minimal PyTorch code changes, or multi-backend portability.
+In **December 2025**, Hugging Face `transformers` v5 removed all `Flax*` (`FlaxAutoModel`, `FlaxPreTrainedModel`, etc.) and `TF*` classes. As of late 2026, running on Cloud TPUs no longer mandates rewriting PyTorch into JAX: choose between **100% PyTorch (`TorchTPU` OSS)**, **staged migration (`torchax`)**, **direct Safetensors + Native JAX**, or **Keras 3**.
 
 ---
 
@@ -8,11 +8,31 @@ In **December 2025**, Hugging Face `transformers` v5 removed all `Flax*` (`FlaxA
 
 | Path | Best For | Weight Source | Key Tradeoffs |
 | :--- | :--- | :--- | :--- |
-| **Direct Safetensors + Native JAX** (**Bonsai**, **MaxText**, **MaxDiffusion**, custom NNX) | Maximum TPU/GPU speed, Shardy/Explicit sharding, Qwix/Tokamax | HF `.safetensors` via **Orbax `options.CheckpointLayout.SAFETENSORS`** | Requires verifying weight name & transpose mapping once per architecture |
+| **Direct Safetensors + Native JAX** (**Bonsai**, **MaxText**, **MaxDiffusion**, custom NNX) | Maximum TPU/GPU speed, Pathways elasticity, Shardy, Pallas/Qwix/Tokamax | HF `.safetensors` via **Orbax `options.CheckpointLayout.SAFETENSORS`** | Requires verifying weight name & transpose mapping once per architecture |
 | **EasyDeL** (`erfanzar/EasyDeL`) | HF-compatible JAX/NNX training, post-training & serving | Direct HF Hub Safetensors auto-conversion | Batteries-included HF ergonomics in JAX NNX |
-| **`torchax`** (`google/torchax`) | Running existing PyTorch/HF models on TPU/JAX with minimal edits | Existing PyTorch `state_dict` / HF `from_pretrained` | Fast adoption; requires checking ops registry & avoiding dynamic control flow |
+| **`TorchTPU` OSS** (Oct 2026) | 100% PyTorch on TPU (`transformers` v5, `Diffusers`, `TorchTitan`, `VeRL`, `Ray`) | Existing PyTorch `state_dict` / HF `device_map="tpu"` | Zero JAX rewrite; lacks Pathways single-controller & deep JAX compiler control |
+| **`torchax`** (`google/torchax`) | Gradual PyTorch-to-JAX migration & **staged porting** (Visko blueprint) | Existing PyTorch `state_dict` / HF `from_pretrained` | Mixes PyTorch modules with `jax.jit`, Shardy & Pallas; check ops registry |
 | **Keras 3** (`KERAS_BACKEND=jax`) | Teams targeting JAX, PyTorch, and TF from one model definition | KerasHub / `.weights.h5` / Safetensors | Portable `keras.distribution`; slightly coarser control than raw NNX + Shardy |
-| **`vllm-torchtpu`** | Pure LLM serving of unmodified PyTorch HF models on TPU | Standard HF PyTorch checkpoint | Best if you only need TPU inference without maintaining JAX model code |
+| **`vLLM-TorchTPU` / `SGLang-TorchTPU`** | Pure LLM/VLM serving of unmodified PyTorch HF models on TPU | Standard HF PyTorch checkpoint | Best if you only need TPU inference without maintaining JAX model code |
+
+### 1.1 `TorchTPU` OSS (Oct 2026) vs. `torchax` vs. Native JAX
+
+Co-developed with Meta and open-sourced in **October 2026**, **`TorchTPU` OSS** brings native PyTorch (`eager` debug + `torch.compile`) directly to Cloud TPUs. Choose the lowest-friction tier that satisfies your compiler and scaling requirements:
+
+| Dimension | `TorchTPU` OSS (Oct 2026) | `torchax` (`google/torchax`) | Native JAX (Flax NNX / MaxText / Bonsai) |
+| :--- | :--- | :--- | :--- |
+| **Execution Model** | Native PyTorch (`eager` debug + `torch.compile` on XLA/TPU) | `__torch_dispatch__` tensor wrapper lowering into `jax.jit` / XLA | Pure JAX tracing (`jax.jit`, Shardy SPMD, XLA) |
+| **Ecosystem & Frameworks** | HF `transformers` v5 (`device_map="tpu"`), `Diffusers`, **`TorchTitan` + SimpleFSDP (52% MFU on 8,192 Ironwood TPUs)**, **`vLLM-TorchTPU`**, **`SGLang-TorchTPU`**, **`VeRL`**, **`Ray`**, `tpu-sync-torch` | Gradual hybrid PyTorch + `call_jax` (Optax, Shardy, Tokamax/Pallas Attention, `torchax.interop.JittableModule`) | **Cloud Pathways GA** (`JAX_PLATFORMS=proxy`), **Pallas / Tokamax**, **Qwix**, **Orbax**, **Grain**, **MaxText**, `tpu-sync-jax` |
+| **Code Migration Effort** | **Zero JAX rewrite** (standard PyTorch APIs & `torch.compile`) | **Incremental** (swap only hot blocks to JAX via `call_jax` / XProf) | **Full JAX port** (verify weight transposes & parity harness) |
+| **Best Fit** | Teams staying 100% PyTorch on TPUs across pretraining, RL (`VeRL`/`Ray`), or serving | Multimodal / world-model teams needing fast TPU bring-up + selective JAX kernel tuning | **Pathways** single-controller elasticity, **Pallas/Shardy** vertical integration, **SciML**, lowest per-step latency |
+
+```python
+# TorchTPU OSS quick check in Hugging Face transformers v5
+from transformers import AutoModelForCausalLM
+
+# Runs unmodified PyTorch weights natively on TPU without JAX code
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-32B", device_map="tpu")
+```
 
 ---
 
@@ -119,7 +139,37 @@ out = jitted(torch.ones((2, 64), device="jax"))
 
 ---
 
-## 6. Keras 3 on JAX (`keras.distribution`)
+## 6. Staged Porting & Batch=1 Real-Time Streaming Pattern (Visko Blueprint)
+
+When bringing latency-sensitive PyTorch multimodal, audio, or continuous world-model pipelines onto Cloud TPUs, avoid an all-or-nothing rewrite. Follow the **Visko Real-Time World-Model Blueprint (Oct 2026)**:
+
+### 6.1 Three-Stage Porting Workflow (`torchax` -> XProf -> Selective JAX)
+
+1. **Fast TPU Bring-Up (`torchax` + Pallas Attention)**: Execute the PyTorch pipeline on TPU with `torchax` + `JittableModule`, dispatching attention ops to **Pallas Attention** (`tokamax.splash_attention` via `call_jax`).
+2. **Profile with XProf**: Capture an XProf trace on the live TPU slice to isolate exact host-to-device gaps, Python dispatch overhead, and unoptimized kernels instead of guessing.
+3. **Selective Pure JAX Port**: Rewrite *only* the latency-bottleneck components in pure JAX (Visko achieved a **5.8x audio speedup**, reaching **1.07x real-time playback at 18 fps** on a single TPU slice).
+
+### 6.2 Batch-Size-1 Continuous Video & World-Model Rules
+
+| Rule | Why It Matters at `batch=1` | Production Configuration |
+| :--- | :--- | :--- |
+| **Ulysses Context Parallelism** | Beats Tensor Parallelism and Ring Attention on `batch=1` real-time frames | Split sequence/spatiotemporal tokens across devices and swap into head-sharded layout via `all-to-all` |
+| **Native `bfloat16` Precision** | Avoids cross-chunk **FP8 quantization drift** across long continuous streams | Keep stream state, residual caches, and chunked generation in native **`jnp.bfloat16`** |
+| **Persistent XLA Compilation Cache** | Eliminates multi-minute cold compile stalls on worker restarts/autoscaling | Set `JAX_COMPILATION_CACHE_DIR` (or `jax.config.update("jax_compilation_cache_dir", ...)` / GCS cache) for sub-minute restarts |
+
+```python
+import jax
+
+# Enable persistent XLA compilation caching for sub-minute serving worker restarts
+jax.config.update("jax_compilation_cache_dir", "gs://my-bucket/xla_cache")
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 2.0)
+```
+
+> **Complementary Video Diffusion Tips (Lightricks)**: Unit-test sharding specs on a **single cheap CPU** before reserving TPU slices, wrap denoising step loops in **`jax.lax.fori_loop`** to shrink XLA compile time and HBM overhead, and benchmark MFU against **MaxText** as a concrete baseline.
+
+---
+
+## 7. Keras 3 on JAX (`keras.distribution`)
 
 When cross-framework portability across JAX, PyTorch, and TensorFlow is required, set `KERAS_BACKEND="jax"` **before importing `keras`**:
 

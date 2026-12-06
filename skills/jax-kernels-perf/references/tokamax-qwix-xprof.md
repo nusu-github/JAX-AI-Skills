@@ -58,6 +58,12 @@ xprof --port=8791 /tmp/profile-data
 | **Memory Viewer** | What drives peak HBM or OOMs (activations vs. optimizer)? | `jax.remat` / `remat_policy`, `donate_argnums`, lower `kv_cache` precision |
 | **Megascale Viewer** | Are multi-pod / DCN collectives stalling specific slices/hosts? | Adjust ICI vs. DCN mesh axes, check stragglers, tune combine thresholds |
 
+### 1.3 Ray on GKE Observability + Managed XProf (Nov 30, 2026)
+
+- **Ray 2.56 / 2.58 + KubeRay 1.8 (`RayNodeEventForwarder`)**: Forwards Kubernetes Pod scheduling, eviction, preemption, and OOM events alongside node-level GPU/TPU/host hardware faults into the Ray Dashboard and structured Cloud Logging.
+- **Live Worker Profiling -> Managed XProf**: Trigger **on-demand JAX XLA profiler captures directly on live Ray TPU workers** and inspect them inside **GKE ML Diagnostics Managed XProf** via shareable trace URLs (no local TensorBoard or SSH tunneling required).
+- **Persistent XLA Compilation Caching**: Always set `JAX_ENABLE_COMPILATION_CACHE=yes` and `JAX_COMPILATION_CACHE_DIR` (`gs://...` or shared NVMe) across TPU/GPU training and real-time streaming jobs for sub-minute worker restarts and AutoPGLE executable reuse.
+
 ---
 
 ## 2. NVIDIA JAX-Toolbox (`docs.nvidia.com/jax-toolbox/dev/llms.txt`)
@@ -90,12 +96,12 @@ JAX_COMPILATION_CACHE_EXPECT_PGLE=yes nsys-jax -o trace.nsys-rep python train.py
 | **`CUDA_DEVICE_MAX_CONNECTIONS`** | `1` (**Hopper only**) | Enforces strict stream ordering on Hopper; **do NOT set on Blackwell (B200)**. |
 | **Blackwell Command Buffers** | `--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL` | Reduces CPU launch overhead with CUDA Graphs on Blackwell. |
 | **Memcpy Local P2P** | `--xla_gpu_use_memcpy_local_p2p=true` | Uses Copy Engine for intra-node single-process P2P transfers. |
-| **MaxText NVFP4 (Blackwell)** | `quantization=te_nvfp4` (or `te_nvfp4_no_rht`) | Enables 16x16 Random Hadamard Transform (`te_nvfp4`) for Wgrad convergence; pair with `remat_policy='minimal_with_context_and_quantization'`. |
+| **MaxText NVFP4 (Blackwell)** | `quantization=te_nvfp4` / `NVFP4BlockScaling` | Enables 16x16 Random Hadamard Transform + automatic backward **Stochastic Rounding (SR)**; pair with `remat_policy='minimal_with_context_and_quantization'`. |
 | **JAX 0.12.1 Emulated BF16** | `DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` / `_X4` | Emulates BF16 matmul precision using 3 or 4 FP8 products accumulated in FP32. |
 
 ---
 
-## 3. Tokamax (`openxla/tokamax`) — Autotuned SOTA Kernels
+## 3. Tokamax (`openxla/tokamax`) & TPU Generation Tuning
 
 Tokamax provides production-hardened JAX/Pallas kernels (plus PyTorch TPU APIs) with shared `ArgSpecs` workload catalogs, correctness tests, and autotuning.
 
@@ -134,6 +140,12 @@ with result:
 - **Regression Testing**: Every Tokamax op provides a portable pure-JAX reference (`_fwd`) and `ArgSpecs` workload catalogs (`test_base.py`); validate any fused or custom config against the unfused reference with `chex.assert_trees_all_close` / `all_equal`.
 - **Serialization Caveat**: Functions exported with Tokamax kernels are bound to the target device hardware (losing cross-device StableHLO portability) and follow JAX's 6-month serialization compatibility window.
 
+### 3.3 Hardware & VMEM/CAE Targeting (Ironwood, TPU 8t/8tx, TPU 8i/8i Max)
+
+- **Ironwood (`TPU v7x`)**: First TPU with native **FP8 MXU** + hardware SR. Configure **`TP=2`** to saturate its dual-chiplet die-to-die interconnect alongside FSDP + EP + CP, **Tokamax** Splash Attention & Megablox GMM, and explicit **VMEM** pipelining.
+- **`TPU 8t` & `TPU 8tx` (2026)**: **8t** scales 3D Torus Superpods (up to 9,600 chips / 2 PB HBM, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs FP4, 6,528 GB/s HBM BW, SparseCore, **Virgo Network**, **TPUDirect RDMA/Storage**, Arm Axion; 2.7x training perf/dollar vs. Ironwood). **8tx** (Nov 2026) adds hardware-isolated confidential computing with **5th Gen AMD EPYC** host CPUs.
+- **`TPU 8i` & `TPU 8i Max` (2026)**: **8i** uses **`Boardfly`** topology (1,152 chips/Pod, 288 GB HBM, **384 MB on-chip SRAM / VMEM**, 8,601 GB/s HBM BW, 10.1 PFLOPs FP4) plus a **Collectives Acceleration Engine (CAE)** programmed via **Pallas/Mosaic**. **8i Max** (Nov 2026) packages dual 8i chips (**2x compute, 2x SRAM, 2x HBM bandwidth**) for ultra-long-context and multi-agent serving.
+
 ---
 
 ## 4. Qwix (`google/qwix` `0.1.9`, Nov 2026) — Regex Model-Surgery Quantization
@@ -170,3 +182,34 @@ odml_rules = [qwix.QuantizationRule(weight_qtype="int8", act_qtype="int8")]
 qat_model = qwix.quantize_model(nnx_model, qwix.OdmlQatProvider(odml_rules, strict=True), sample_input)
 # After training, convert with collected params + QuantStat and export via ai_edge_jax.convert(..., _litert_converter_flags={"_experimental_strict_qdq": True})
 ```
+
+---
+
+## 5. Stochastic Rounding (SR) & Streaming Precision Engineering
+
+### 5.1 Why `O(N)` RTN Fails vs. `E[SR(x)] = x` (`O(sqrt(N))`)
+
+Standard **Round-to-Nearest (RTN)** introduces systematic **`O(N)` rounding bias**: tiny gradient updates below half a ULP are consistently clipped to zero, causing `FP8`, `INT8`, `INT4`, `FP4`, or `NVFP4` training to stall. **Stochastic Rounding (SR)** probabilistically rounds values up or down in proportion to their distance from neighboring grid levels so **`E[SR(x)] = x`**, converting systematic bias into an unbiased **`O(sqrt(N))` random walk**.
+
+### 5.2 Hardware & Framework Support
+
+- **Cloud TPU MXUs**: Support native hardware SR (`INT4`, `INT8`, `FP8`), abstracted seamlessly through **Qwix**.
+- **NVIDIA Blackwell (`GB200` / `A4X` VMs)**: Supports native **NVFP4** via the **`NVFP4BlockScaling`** recipe, which automatically applies SR in the backward pass alongside 16x16 Random Hadamard Transforms.
+
+### 5.3 The 3 Production Rules for Stochastic Rounding
+
+1. **Training Only (Use RTN for Inference)**: Never enable SR during serving or evaluation; always deploy deterministic **RTN** for reproducible outputs.
+2. **Gradient-Norm Divergence Triage**: Inspect gradient norms on unstable low-precision runs — **vanishing gradient norms** signal RTN update clipping (enable SR); **exploding gradient norms** indicate another bug (learning rate, block scaling, or numerical instability).
+3. **Deterministic Randomness (`jax.random.key`)**: Always seed SR globally using typed **`jax.random.key(seed)`** (never legacy `PRNGKey`) for repeatable training and exact checkpoint reproducibility.
+
+```python
+import jax
+
+# Seed globally with typed PRNG keys for reproducible "deterministic randomness" under SR
+sr_root_key = jax.random.key(42)
+step_key, sr_root_key = jax.random.split(sr_root_key)
+```
+
+### 5.4 Continuous Real-Time Video & World-Model Streams
+
+For continuous chunked real-time generation (where outputs feed autoregressively into future chunks), keep **native BF16** rather than FP8 to avoid **cross-chunk quantization error drift**, paired with **persistent XLA compilation caching** (`JAX_COMPILATION_CACHE_DIR`) for sub-minute restarts.

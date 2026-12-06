@@ -1,6 +1,6 @@
 # JAX Export, StableHLO, Python-Free & Edge Inference (2026)
 
-This guide covers ahead-of-time graph export from JAX into **OpenXLA StableHLO**, compatibility guarantees, Python-free server runtimes (**XLA Serving Engine / XSE** and **Direct PJRT C API** binaries), and on-device edge deployment (**Google LiteRT / LiteRT-LM** and **IREE**).
+This guide covers ahead-of-time graph export from JAX into **OpenXLA StableHLO**, compatibility guarantees, Python-free server runtimes (**XLA Serving Engine / XSE** and **Direct PJRT C API** binaries), and on-device edge deployment (**Google LiteRT / LiteRT-LM with `ML Drift`** and **IREE**).
 
 ---
 
@@ -109,10 +109,12 @@ When embedding JAX models directly inside an existing **C++, Rust, or Go** binar
 
 ## 4. Edge & On-Device Deployment
 
-### 4.1 Google LiteRT & LiteRT-LM (`google-ai-edge`)
+### 4.1 Google LiteRT, LiteRT-LM & `ML Drift` (`google-ai-edge`)
 
 **LiteRT** (the evolution of TensorFlow Lite) and **LiteRT-LM** (C++ orchestration for on-device LLMs managing KV caches, tokenization, and streaming) power Android, iOS, embedded Linux, MCUs, and Web (`LiteRT.js` WebGPU/WebGL) via XNNPACK CPU, GPU, Core ML, and vendor NPU delegates.
 
+- **`ML Drift` (`https://github.com/google-ai-edge/ml-drift`, Oct 2026)**: Open-source cross-platform on-device GPU compute engine inside **LiteRT** replacing legacy TFLite GPU delegate modules. Abstracts **OpenGL ES**, **OpenCL**, **Metal**, and **WebGPU** under one portable GPU backend with enhanced **5D tensor support** and higher on-device **GenAI** throughput.
+- **Google AI Edge Portal**: Managed benchmarking and debugging suite for testing on-device ML & LLM latency, memory, and numerical parity at scale across real mobile hardware targets before release.
 - **Recommended JAX Integer Path**: Apply fusion-aware static-range QAT with **`qwix.OdmlQatProvider`** -> convert via **`qwix.OdmlConversionProvider`** -> export full-integer `.tflite` using **`ai_edge_jax.convert(..., _litert_converter_flags={"_experimental_strict_qdq": True})`**.
 - **Legacy Fallback (`jax2tf` -> SavedModel -> TFLite)**: Google AI Edge still documents `jax2tf.convert` -> `tf.saved_model.save` -> `TFLiteConverter` for legacy TF pipelines, but avoid introducing `jax2tf` in greenfield JAX projects where Qwix ODML + `ai_edge_jax` (or StableHLO-based tooling) suffices.
 
@@ -141,6 +143,6 @@ iree-run-module --module=model_vulkan.vmfb --function=main --input="1x3x224x224x
 | **Server Non-LLM / High-QPS Microservice** | **XLA Serving Engine (`XSE` / NSE)** | `xla-saved-model` (StableHLO + TensorStore) | Full batching, warmup, multi-host TPU/GPU; zero Python GIL |
 | **Standalone C++ / Rust / Go Binary (Known GPU/TPU)** | **Direct PJRT C API (AOT)** | `executable.pjrt` + `metadata.json` | Fastest startup (ms), smallest runtime; tied to target HW/plugin |
 | **Standalone Native Binary (Multi-GPU Portability)** | **Direct PJRT C API (Compile + Cache)** | StableHLO bytecode (`jax.export`) | Hardware-portable across SKUs/drivers; first-run compile latency |
-| **Android / iOS / Vendor NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT / LiteRT-LM** | Quantized `.tflite` | Best mobile NPU/XNNPACK coverage; static-range int8 QAT recommended |
+| **Android / iOS / Vendor NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT / LiteRT-LM (`ML Drift`)** | Quantized `.tflite` | Best mobile GPU (`ML Drift`), NPU & XNNPACK coverage; benchmark via Google AI Edge Portal |
 | **Vulkan / Metal / Embedded / RISC-V** | **`jax.export` (StableHLO) -> `iree-compile`** | `.vmfb` + C `iree-runtime` | Tiny embedded C VM; works where XLA/PJRT plugins are unavailable |
-| **Autoregressive Long-Context LLMs** | **`vLLM-JAX` / `SGLang-JAX`** | Safetensors / Orbax + Pallas KV | PagedAttention / Radix KV sharing beats static-graph engines |
+| **Autoregressive Long-Context LLMs** | **`vLLM-JAX` / `SGLang-JAX` (+ `llm-d 1.0` / `TPU Sync`)** | Safetensors / Orbax + Pallas KV | PagedAttention / Radix KV sharing & lock-free KV tiering beat static-graph engines |

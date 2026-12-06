@@ -13,8 +13,8 @@ Because core JAX, Flax, Optax, Orbax, Grain, Qwix, and Tunix documentation sites
 - **Pattern**: Append `.md.txt` to any `docs.cloud.google.com` page URL, or send the HTTP header `Accept: text/markdown`.
 - **High-value endpoints**:
   - `https://docs.cloud.google.com/tpu/docs/jax-ai-stack.md.txt`
-  - `https://docs.cloud.google.com/tpu/docs/intro-to-tpu.md.txt` (TPU v6e Trillium, v7 Ironwood, TPU 8t / 8i architecture details)
-- **Coverage**: Cloud TPU topologies, Pathways setup, GKE/VM runtime flags, XProf TPU profiling, and official JAX AI Stack cloud guidance.
+  - `https://docs.cloud.google.com/tpu/docs/intro-to-tpu.md.txt` (TPU v6e Trillium, v7 Ironwood, TPU 8t / 8i / 8tx / 8i Max architecture details)
+- **Coverage**: Cloud TPU topologies, Cloud Pathways GA (`JAX_PLATFORMS=proxy`), GKE/Slurm runtime flags, Ray on GKE + Managed XProf profiling, and official JAX AI Stack cloud guidance.
 
 ### Channel 3: Google Developer Knowledge MCP
 - **Endpoint**: `https://developerknowledge.googleapis.com/mcp`
@@ -36,7 +36,10 @@ When verifying exact API promotions, flag removals, or recent releases, inspect 
 | **Shardy** | `openxla/shardy` | `https://openxla.org/shardy`, `docs/` |
 | **StableHLO** | `openxla/stablehlo` | `https://openxla.org/stablehlo`, `docs/` (5yr/2yr compatibility, CHLO/VHLO bytecode, `jax.export` tutorials) |
 | **XLA Serving Engine (XSE)** | `openxla/xla-serving` | `README.md`, `docs/` (`xla-saved-model`, C++ PJRT server containers, dynamic batching, AOT) |
+| **TPU Sync** | `google/tpu-sync` | `README.md`, `docs/` (native C++ KV-cache tiering, `PJRT_RawBuffer`, `tpu-sync-jax` / `tpu-sync-torch`, RL weight transfer) |
+| **llm-d** | `llm-d/llm-d` | `README.md`, `docs/` (`llm-d 1.0` CNCF Sandbox distributed serving, `DisaggregatedSet`, prefix/session routing, RL time-slicing) |
 | **LiteRT / LiteRT-LM** | `google-ai-edge/LiteRT`, `google-ai-edge/LiteRT-LM` | `README.md`, `docs/` (on-device delegates, XNNPACK, mobile NPU, on-device LLMs) |
+| **ML Drift** | `google-ai-edge/ml-drift` | `README.md`, `docs/` (cross-platform on-device GPU compute engine inside LiteRT replacing legacy TFLite GPU delegates) |
 | **IREE** | `iree-org/iree` (`https://iree.dev`) | `docs/` (StableHLO -> `iree-compile` `.vmfb` -> C `iree-runtime` for Vulkan/Metal/RISC-V) |
 | **vLLM-JAX** | `vllm-project/vllm-jax` | `README.md`, `docs/` (reorganized Oct 2026 from `tpu-inference`) |
 | **SGLang-JAX** | `sgl-project/sglang-jax` | `README.md`, `docs/` |
@@ -64,12 +67,18 @@ python3 scripts/fetch_jax_docs.py --list --json
 # 3. Preview target URL without making a network request
 python3 scripts/fetch_jax_docs.py --source nvidia-jax-toolbox --dry-run
 python3 scripts/fetch_jax_docs.py --source stablehlo-docs --dry-run
+python3 scripts/fetch_jax_docs.py --source tpu-sync-readme --dry-run
+python3 scripts/fetch_jax_docs.py --source llm-d-readme --dry-run
+python3 scripts/fetch_jax_docs.py --source ml-drift-readme --dry-run
 python3 scripts/fetch_jax_docs.py --changelog jax --dry-run
 python3 scripts/fetch_jax_docs.py --pypi orbax-checkpoint --dry-run
 
 # 4. Fetch live content (truncated to manage context budget)
 python3 scripts/fetch_jax_docs.py --source cloud-tpu-jax-ai-stack --max-chars 8000
 python3 scripts/fetch_jax_docs.py --source xla-serving-readme --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source tpu-sync-readme --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source llm-d-readme --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source ml-drift-readme --max-chars 8000
 python3 scripts/fetch_jax_docs.py --changelog jax --max-chars 6000
 python3 scripts/fetch_jax_docs.py --pypi qwix
 ```
@@ -83,7 +92,10 @@ python3 scripts/fetch_jax_docs.py --pypi qwix
   - `stablehlo-docs` (`https://openxla.org/stablehlo`)
   - `stablehlo-readme` (`https://raw.githubusercontent.com/openxla/stablehlo/main/README.md`)
   - `xla-serving-readme` (`https://raw.githubusercontent.com/openxla/xla-serving/main/README.md`)
+  - `tpu-sync-readme` (`https://raw.githubusercontent.com/google/tpu-sync/main/README.md`)
+  - `llm-d-readme` (`https://raw.githubusercontent.com/llm-d/llm-d/main/README.md`)
   - `litert-readme` (`https://raw.githubusercontent.com/google-ai-edge/LiteRT/main/README.md`)
+  - `ml-drift-readme` (`https://raw.githubusercontent.com/google-ai-edge/ml-drift/main/README.md`)
   - `maxtext-agents` (`https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/main/AGENTS.md`)
   - `jax-tpu-embedding-agents` (`https://raw.githubusercontent.com/jax-ml/jax-tpu-embedding/main/AGENTS.md`)
   - `tokamax-readme` (`https://raw.githubusercontent.com/openxla/tokamax/main/README.md`)
@@ -97,6 +109,6 @@ python3 scripts/fetch_jax_docs.py --pypi qwix
 Before finalizing an architecture or writing migration code:
 1. Check latest PyPI releases (`--pypi jax`, `--pypi flax`, `--pypi orbax-checkpoint`, `--pypi qwix`, `--pypi google-tunix`) and never emit the frozen `jax-ai-stack` metapackage.
 2. Confirm API promotions or removals in `--changelog jax` (for example, `jax.pallas`, `jax.shard_map`, `jax.export`, `jax.new_ref`, `jax.ffi`, and Shardy behavior).
-3. Verify TPU SKU flags and Hopper/Blackwell CUDA flags against `cloud-tpu-jax-ai-stack`, `cloud-tpu-overview`, and `nvidia-jax-toolbox`.
-4. Verify StableHLO compatibility and Python-free XSE / PJRT runtime changes against `stablehlo-docs`, `xla-serving-readme`, and `litert-readme`.
+3. Verify TPU SKU flags (`v6e`, Ironwood, `8t`/`8i`/`8tx`/`8i Max`), Cloud Pathways GA, and Hopper/Blackwell CUDA flags against `cloud-tpu-jax-ai-stack`, `cloud-tpu-overview`, and `nvidia-jax-toolbox`.
+4. Verify StableHLO compatibility, Python-free XSE / PJRT runtime changes, KV-cache tiering / distributed routing, and on-device GPU backends against `stablehlo-docs`, `xla-serving-readme`, `tpu-sync-readme`, `llm-d-readme`, `litert-readme`, and `ml-drift-readme`.
 5. Read `maxtext-agents` before modifying or configuring MaxText training jobs.

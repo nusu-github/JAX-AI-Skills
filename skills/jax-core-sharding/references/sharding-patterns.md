@@ -184,3 +184,57 @@ Donation rules:
 ### Device-Local Layouts (`jax.experimental.layout`)
 
 When profiling shows HBM transpose overhead between a compile-once initializer and a hot loop, use `Format(Layout.AUTO)` during `.trace(...).lower().compile()` to inspect `exe.input_formats` and compile upstream steps with matching `out_shardings=arg_formats`, or constrain intermediates with `with_layout_constraint`.
+
+---
+
+## 6. Hardware Topology & Workload Sharding Patterns (2026)
+
+### 6.1 Ironwood (`TPU v7x`) Dual-Chiplet `TP=2` Parallelism
+
+**Ironwood (`TPU v7x`)** packages two chiplets per module joined by a high-bandwidth die-to-die interconnect and introduces native **FP8 MXUs**. To exploit that interconnect without paying inter-package ICI latency on tensor-parallel collectives:
+- Default to **`tp=2`** along the innermost tensor-parallel axis, then compose **`FSDP + TP=2 + EP + CP`** across the wider mesh (pairing with **Tokamax** Splash Attention, Megablox Grouped MatMul, and VMEM pipelining).
+
+```python
+# Example 64-chip Ironwood mesh: FSDP=8, CP=2, EP=2, TP=2 (TP=2 maps onto dual chiplets)
+ironwood_mesh = jax.make_mesh((8, 2, 2, 2), ("fsdp", "cp", "ep", "tp"))
+jax.set_mesh(ironwood_mesh)
+# Shard MoE/attention activations along ("fsdp", "cp", "tp") and expert weights along ("ep", "fsdp", "tp")
+```
+
+### 6.2 Single-CPU Sharding Unit Tests & `lax.fori_loop` (Lightricks Pattern)
+
+Before reserving expensive TPU slices, follow **Lightricks** production video-diffusion practices to catch sharding bugs and trim XLA compile/HBM cost:
+1. **Unit-Test Sharding on a Single Cheap CPU**: Set `XLA_FLAGS="--xla_force_host_platform_device_count=8"` before importing `jax` and assert `NamedSharding` / `jax.typeof(...)` shapes under `jax.eval_shape` locally on CPU.
+2. **Collapse Repeated Blocks with `lax.fori_loop`**: Instead of unrolling N identical DiT/transformer layers in Python (which explodes XLA HLO size, compile times, and HBM buffers), stack layer parameters along axis `0` and execute with `jax.lax.fori_loop`. Benchmark final MFU against **MaxText** as a concrete reference baseline.
+
+```python
+# Run in unit tests BEFORE importing jax:
+# import os; os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+import jax
+import jax.numpy as jnp
+
+def test_sharding_on_cpu():
+  mesh = jax.make_mesh((4, 2), ("fsdp", "tp"))
+  with jax.set_mesh(mesh):
+    x_spec = jax.ShapeDtypeStruct((16, 64), jnp.bfloat16, sharding=jax.NamedSharding(mesh, jax.P("fsdp", "tp")))
+    w_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16, sharding=jax.NamedSharding(mesh, jax.P("tp", None)))
+    y_shape = jax.eval_shape(lambda a, b: jnp.dot(a, b, out_sharding=jax.P("fsdp", None)), x_spec, w_spec)
+    assert y_shape.sharding.spec == jax.P("fsdp", None)
+
+@jax.jit
+def scanned_blocks(x, stacked_w):
+  # stacked_w shape: (num_layers, dim, dim); XLA compiles the block body once
+  return jax.lax.fori_loop(0, stacked_w.shape[0], lambda i, h: jax.nn.gelu(h @ stacked_w[i]), x)
+```
+
+### 6.3 Batch-Size-1 Ulysses Context Parallelism (Real-Time Video & World Models)
+
+For continuous `batch=1` streaming generation (e.g., interactive 18 fps world models / video synthesis on 1 TPU slice), **Ulysses Context Parallelism** outperforms both Tensor Parallelism and Ring Attention:
+
+| Strategy at `batch=1` | Communication Pattern | Why It Wins or Loses at Real-Time `batch=1` |
+| :--- | :--- | :--- |
+| **Ulysses CP (Recommended)** | Shards sequence/frame axis across `cp`; two `lax.all_to_all` head/seq transposes per attention layer | **Best latency**: local attention stays dense on full sequence for `heads/CP`; `all_to_all` traffic scales inversely with `cp` and avoids skinny matmuls. |
+| **Tensor Parallelism (TP)** | Shards weights; per-layer `all_reduce` / `all_gather` | Skinny `batch=1` GEMMs underutilize MXUs and pay collective sync latency twice per block. |
+| **Ring Attention** | Passes KV chunks sequentially around a `cp` ring | Optimal for massive offline contexts, but sequential ring hops add step latency for short real-time streaming chunks. |
+
+- **Real-time Streaming Rules**: Pair `batch=1` **Ulysses CP** with **native BF16** (preventing cross-chunk FP8 quantization drift across continuous rollout chunks) and **persistent XLA compilation caching** (`JAX_COMPILATION_CACHE_DIR`) for sub-minute worker restarts.

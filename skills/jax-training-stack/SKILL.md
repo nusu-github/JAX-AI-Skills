@@ -1,6 +1,6 @@
 ---
 name: jax-training-stack
-description: "Guides 2026 JAX AI Stack training workflows across Flax NNX (0.12.12+), Equinox, Optax (0.2.9), Orbax v1 (0.11.40+), Grain (0.2.18+), Pathways, MaxText, MaxDiffusion, Bonsai, Tunix (0.1.8+), and SciML (Diffrax, Optimistix, Lineax). Use when authoring models, optimizers, checkpoints, data pipelines, or pretraining/RL/SciML jobs. Do not use for stack selection or audits (use jax-advisor), Shardy/shard_map/Refs (use jax-core-sharding), Pallas/Tokamax/Qwix/XProf (use jax-kernels-perf), or vLLM-JAX/NSE/Safetensors/torchax (use jax-serving-interop)."
+description: "Guides 2026 JAX AI Stack training workflows across Flax NNX (0.12.12+), Equinox, Optax (0.2.9), Orbax v1 (0.11.40+), Grain (0.2.18+), Cloud Pathways GA, MaxText, MaxDiffusion, Bonsai, Tunix (0.1.8+), and SciML (Diffrax, Optimistix, Lineax). Use when authoring models, optimizers, checkpoints, data pipelines, or pretraining/RL/SciML jobs. Do not use for stack selection or audits (use jax-advisor), Shardy/shard_map/Refs (use jax-core-sharding), Pallas/Tokamax/Qwix/XProf (use jax-kernels-perf), or vLLM-JAX/NSE/Safetensors/torchax (use jax-serving-interop)."
 license: Apache-2.0
 ---
 
@@ -9,7 +9,7 @@ license: Apache-2.0
 Use this skill to design and implement model authoring, optimization, checkpointing, deterministic data pipelines, large-scale pretraining, post-training/RL, and SciML in JAX `0.12.1+`.
 
 - Core training libraries (Flax NNX, Equinox, Optax, Orbax v1, Grain): [Flax NNX, Optax, Orbax & Grain](references/flax-nnx-optax-orbax-grain.md)
-- Large-scale & domain frameworks (Pathways, MaxText, MaxDiffusion, Bonsai, Tunix, SciML): [Pretraining, Post-Training & SciML](references/pretraining-posttraining-sciml.md)
+- Large-scale & domain frameworks (Cloud Pathways GA, 3-Layer Goodput, MaxText, MaxDiffusion, Bonsai, Tunix, RL Scaling, SciML): [Pretraining, Post-Training & SciML](references/pretraining-posttraining-sciml.md)
 
 ## 1. Critical Packaging Guardrail
 
@@ -34,11 +34,11 @@ dependencies = [
    Use **Equinox (`equinox`)** -- the co-equal de facto standard alongside Flax NNX, integrating seamlessly with **Diffrax** (ODE/SDE/CDE), **Optimistix** (nonlinear optimization/implicit diff), **Lineax** (linear solvers), and **jaxtyping**.
 3. **Production LLM Pretraining or Diffusion Pretraining (Skip Custom Boilerplate):**
    - **MaxText**: Pure Python/JAX LLM pretraining (Gemma 4 26B MoE/31B Dense, DeepSeek-V3 Engram/mHC, Qwen3/3.8, Kimi-K2, Llama, Muon/MuonClip, Blackwell NVFP4). Replaces legacy T5X/PaxML/Praxis.
-   - **MaxDiffusion**: Flux/Flux.2-Klein, Wan 2.1/2.2 27B Dual-Expert DiT, LTX-2 Video, SDXL with 2D Ulysses+Ring CP and Tokamax Ring Attention.
+   - **MaxDiffusion**: Flux/Flux.2-Klein, Wan 2.1/2.2 27B Dual-Expert DiT, LTX-2 Video, SDXL with 2D Ulysses+Ring CP and Tokamax Ring Attention. Follow Lightricks video-diffusion lessons: unit-test sharding on CPU first, wrap repeated blocks in `lax.fori_loop` to shrink compile time/HBM, and benchmark MFU against **MaxText**.
 4. **Lightweight Research Models (Post-Transformers-v5):**
    Hugging Face `transformers` v5 (Dec 2025) removed all `Flax*` classes. Use **Bonsai (`jax-ml/bonsai`)** (NNX Gemma 3, Qwen 3, Mamba-2, DINOv3), **Levanter (`marin-community/levanter`)** (Haliax named axes), or **EasyDeL**.
 5. **LLM Post-Training, Reasoning & Agentic RL:**
-   Use **Tunix (`google-tunix 0.1.8+`)**: SFT, LoRA/QLoRA (Qwix), DPO, PPO, GRPO, GSPO, distillation, and multi-turn Agentic RL with async rollouts.
+   Use **Tunix (`google-tunix 0.1.8+`)**: SFT, LoRA/QLoRA (Qwix), DPO, PPO, GRPO, GSPO, distillation, and multi-turn Agentic RL with async rollouts. Scale RL fleets with **`tpu-sync-jax`**, **`llm-d 1.0`** cooperative time-slicing (>70% duty cycle), **GKE Agent Sandbox (GA)** + RL SDK, and **OpenRL (CNCF Sandbox)**.
 
 ## 3. Core 2026 Training Stack Summary
 
@@ -48,7 +48,7 @@ dependencies = [
 | **Optimization** | **Optax (`0.2.9`)** | `optax.chain` (grad clip, schedules, `MultiSteps` accum); `optax.contrib.muon` / Shampoo; `optax.lbfgs` (absorbed from EOL `JAXopt`) |
 | **Checkpointing** | **Orbax v1 (`orbax-checkpoint 0.11.40+`)** | `orbax.checkpoint.v1` (`arXiv:2605.23066`): `training.Checkpointer`, TensorStore + OCDBT (3.5x faster save / 2x faster load vs PyTorch DCP), async/emergency saves, `CheckpointLayout.SAFETENSORS` |
 | **Data Pipeline** | **Grain (`0.2.18+`)** | `MapDataset` (lazy random access, global shuffle) -> `.to_iter_dataset()` -> `.batch()`; ArrayRecord/Bagz/Parquet/GCS; Prometheus telemetry; atomic Orbax checkpointing |
-| **Multi-Pod Runtime** | **Pathways** | Single-controller Python client across multi-pod/DCN chips, Megascale XLA, automatic preemption recovery |
+| **Multi-Pod Runtime & Storage** | **Cloud Pathways (GA)** | IFRT + `JAX_PLATFORMS=proxy` + `pathwaysutils`, persistent GCS compile cache, colocated Grain/Orbax sidecars (shared mem), N-1 elastic snapshots, Interactive/Shared Service, Slurm Cluster Director preview; **Cloud Storage Rapid**, **Managed Lustre GA**, **TPUDirect** |
 
 ### Canonical Flax NNX + Optax + Orbax v1 + Grain Step
 
@@ -86,6 +86,19 @@ ds_iter = iter(grain.MapDataset.range(1000).seed(0).shuffle().to_iter_dataset().
 ckptr = ocp.training.Checkpointer("/tmp/run_ckpts")
 ```
 
+### Cloud Pathways GA, 3-Layer Goodput & RL Fleet Scaling
+
+```bash
+# Single-controller Cloud Pathways GA runtime + persistent GCS XLA cache
+export JAX_PLATFORMS=proxy
+export JAX_ENABLE_COMPILATION_CACHE=yes
+export JAX_COMPILATION_CACHE_DIR="gs://<bucket>/xla-compile-cache"
+# Client uses `pathwaysutils` with colocated Python sidecars (Grain/Orbax via shared memory)
+```
+
+- **3-Layer Cluster-Level Goodput**: Shift from single-chip MTBF to **64-TPU Cube + OCS** availability: (1) **Infrastructure** (healthy cubes + OCS reconfiguration), (2) **Framework** (JAX + Pathways hot-swap & **N-1 slice** elastic resharding from host-memory snapshots without crashing the client), (3) **Application** (Orbax auto/multi-tier checkpointing + atomic Grain replay).
+- **RL Fleet Efficiency**: Use **`tpu-sync-jax`** for lock-free DMA/DCN trainer-to-sampler weight sync (with auto topology resharding) and **`llm-d 1.0` cooperative time-slicing** to raise RL duty cycle from **~40% to >70%**.
+
 ## 4. Anti-Pattern Checklist
 
 - **Never** use `pip install jax-ai-stack` for JAX 0.12+ projects (pinned to frozen `2025.10.28` / `jax==0.8.0`).
@@ -94,3 +107,4 @@ ckptr = ocp.training.Checkpointer("/tmp/run_ckpts")
 - **Never** omit `wrt=` in `nnx.Optimizer(...)` or `model` in `optimizer.update(model, grads)` on Flax `0.12+`.
 - **Never** load distributed checkpoints without an `abstract_state` contract when topology/sharding or dtype changes across runs.
 - **Never** leave the data loader uncheckpointed in long runs; checkpoint Grain's `DatasetIterator` atomically with Orbax so crashes or loss spikes rewind to the exact sample.
+- **Never** allocate multi-slice TPUs without persistent GCS compilation caching, a single-CPU sharding test (`lax.fori_loop` for repeated blocks), or `tpu-sync-jax` + `llm-d 1.0` time-slicing for large RL loops.

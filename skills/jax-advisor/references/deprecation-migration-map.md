@@ -19,7 +19,7 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 | **Flax Linen (`flax.linen`)** | `API-008` | **Maintenance mode** (split docs; avoid in new code) | **Flax NNX** (`flax.nnx`); migrate incrementally via **`flax.nnx.bridge`**. |
 | **Trax / Objax / Elegy** | `DEPS-002` | **Stalled / Legacy** | **Flax NNX**, **Equinox**, or **Keras 3** (for Keras-style workflows). |
 | **T5X / Pax (`paxml`) / Praxis** | `DEPS-002` | **Legacy Google infra** | **MaxText** + **Flax NNX** + **Grain** + **Orbax v1** + **Pathways**. |
-| **`jax2tf` -> TF Serving** | `API-007` | **Legacy serving detour** (TF 2.21 maintenance Mar 2026) | **XLA Serving Engine (`XSE` / NSE) + Orbax Serialization** or **Direct PJRT C API** (server), and **Qwix ODML + LiteRT / LiteRT-LM** or **IREE** (edge). |
+| **`jax2tf` -> TF Serving** | `API-007` | **Legacy serving detour** (TF 2.21 maintenance Mar 2026) | **XLA Serving Engine (`XSE` / NSE) + Orbax Serialization** or **Direct PJRT C API** (server), and **Qwix ODML + LiteRT (`ML Drift` GPU engine) / LiteRT-LM** or **IREE** (edge). |
 | **GSPMD / `jax_use_shardy_partitioner`** | `API-006` | **Retired / No-op flag** | **Shardy** (default MLIR partitioner) with `jax.jit` + `NamedSharding` / `AxisType.Explicit`. |
 | **`jax.experimental.host_callback`** | `API-002` | **Removed** | `jax.debug.callback` (inspection/logging) or `jax.experimental.io_callback` (ordered I/O returning values). |
 | **`jax.experimental.pallas`** | `API-003` | **Promoted to top-level** (JAX 0.12.1) | **`jax.pallas`** (and `jax.pallas.tpu`, `jax.pallas.mosaic_gpu`, Fuser API). |
@@ -139,4 +139,27 @@ Because `transformers>=5.0` (Dec 2025) removed `FlaxAutoModel` and all `Flax*` c
 - **Export**: Replace `jax.experimental.export` (or archiving `jit().lower().compiler_ir()`) with top-level `jax.export.export(...)` + `Exported.serialize()` / `mlir_module_serialized` (StableHLO VHLO bytecode).
 - **PRNG keys**: Replace `jax.random.PRNGKey(0)` with typed `jax.random.key(0)`.
 - **External C++/CUDA ops**: Replace legacy XLA `register_custom_call_target` with `jax.ffi.register_ffi_target` + `jax.ffi.ffi_call` (or `cutlass.jax.cutlass_call` via `nvidia-cutlass-dsl`).
-- **Serving & Edge**: Replace **JetStream** with **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`); replace `jax2tf -> TF Serving` with **XLA Serving Engine (`XSE`, `openxla/xla-serving`; formerly NSE) + Orbax Serialization** or **Direct PJRT C API** (C++/Rust/Go) on servers, and **Qwix ODML + LiteRT / LiteRT-LM** or **StableHLO -> IREE** (`.vmfb`) on edge.
+- **Serving & Edge**: Replace **JetStream** with **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`) behind **`llm-d 1.0` + `TPU Sync`**; replace `jax2tf -> TF Serving` with **XLA Serving Engine (`XSE`, `openxla/xla-serving`; formerly NSE) + Orbax Serialization** or **Direct PJRT C API** (C++/Rust/Go) on servers, and **Qwix ODML + LiteRT (`ML Drift` GPU engine) / LiteRT-LM** or **StableHLO -> IREE** (`.vmfb`) on edge.
+
+### 2.7 Staged PyTorch-to-TPU/JAX Porting (`TorchTPU` OSS vs `torchax`)
+
+1. **Stay 100% PyTorch on TPUs (`TorchTPU` OSS, Oct 2026)**: When migrating PyTorch workloads to Cloud TPUs without rewriting model code into JAX, use **`TorchTPU`** (`transformers` v5 `device_map="tpu"`, `Diffusers`, **`TorchTitan` + SimpleFSDP** reaching 52% MFU across 8,192 Ironwood TPUs, **`vLLM-TorchTPU`**, **`SGLang-TorchTPU`**, `VeRL`, `Ray`).
+2. **Staged PyTorch-to-JAX Porting (`torchax` + XProf -> Selective Pure JAX)**:
+   - Run existing PyTorch components on TPU quickly using **`torchax` + Pallas Attention**, profile with **XProf / Managed XProf**, and selectively rewrite only profiler-verified latency bottlenecks into pure JAX (Visko blueprint: **5.8x audio speedup**, achieving **1.07x real-time playback at 18 fps** on one TPU slice).
+   - **Continuous batch=1 video/world-model rules**: Use **Ulysses context parallelism** (beats TP and Ring Attention at `batch=1`), stay in **native BF16** (avoids cross-chunk FP8 error accumulation), and enable **persistent XLA compilation caching**.
+   - **Video diffusion hardening (Lightricks lessons)**: Unit-test sharding logic on a **single cheap CPU** before reserving TPUs, wrap diffusion loops in **`lax.fori_loop`** to shrink compile time and HBM overhead, and benchmark MFU against **MaxText**.
+
+## 3. Large-Scale Multi-Agent TF-to-JAX Migration Playbook (Google 6.4x-8x Blueprint)
+
+Single-agent one-shot rewrites routinely fail on multi-file, thousands-of-lines production TensorFlow models due to context loss, hallucinated APIs, and silent state or numerical drift. Adopt Google's **3-role multi-agent migration pipeline** paired with a **dual verification gate**:
+
+### 3.1 Three-Role Multi-Agent Pipeline
+
+1. **Planner (Static Dependency DAG)**: Runs deterministic static dependency analysis over the TF repository to decompose migration work **bottom-up from leaf nodes** (layers/ops with zero unmigrated dependencies) upward to top-level models.
+2. **Orchestrator (Context Chunking & Recovery)**: Groups DAG steps into tight, token-bounded context chunks, injects repository-specific **Playbooks + Golden Examples**, and handles build/test failure recovery and retries.
+3. **Coder (Strict Test-and-Fix Loop)**: Operates in an isolated per-component loop — reading legacy files, writing idiomatic JAX / Flax NNX code, running builds, and passing component unit tests before advancing up the dependency tree.
+
+### 3.2 Dual Verification Gate (Required Per Migrated Component)
+
+1. **Quantitative Gate — Algorithmic Gradient Ascent Parity**: Rather than relying on random smoke-test tensors, run **algorithmic gradient ascent** over inputs to actively search for the **maximum numerical discrepancy** between original TF and migrated JAX layers (catching subtle broadcast, precision, or boundary-case divergence).
+2. **Qualitative Gate — Blind-Audit LLM Judge**: Score migrated modules via an independent **blind-audit LLM Judge** against a framework-agnostic architectural checklist (idiomatic pure functional structure, explicit PRNG keys/sharding, zero hidden mutable state leaks or deprecated APIs).

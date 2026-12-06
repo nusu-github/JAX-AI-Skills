@@ -524,6 +524,9 @@ class TestFetchJaxDocs(unittest.TestCase):
         self.assertIn("nvidia-jax-toolbox", res_text.stdout)
         self.assertIn("cloud-tpu-jax-ai-stack", res_text.stdout)
         self.assertIn("stablehlo-docs", res_text.stdout)
+        self.assertIn("tpu-sync-readme", res_text.stdout)
+        self.assertIn("ml-drift-readme", res_text.stdout)
+        self.assertIn("llm-d-readme", res_text.stdout)
 
         res_json = run_cli(FETCH_SCRIPT, "--list", "--json")
         self.assertEqual(res_json.returncode, 0, res_json.stderr)
@@ -539,9 +542,12 @@ class TestFetchJaxDocs(unittest.TestCase):
                 "stablehlo-readme",
                 "xla-serving-readme",
                 "litert-readme",
+                "ml-drift-readme",
                 "maxtext-agents",
                 "jax-tpu-embedding-agents",
                 "tokamax-readme",
+                "tpu-sync-readme",
+                "llm-d-readme",
                 "vllm-jax-readme",
                 "sglang-jax-readme",
                 "bonsai-readme",
@@ -558,6 +564,33 @@ class TestFetchJaxDocs(unittest.TestCase):
         )
         self.assertEqual(res_src.returncode, 0, res_src.stderr)
         self.assertIn("https://docs.nvidia.com/jax-toolbox/dev/llms.txt", res_src.stdout)
+
+        res_tpu_sync = run_cli(
+            FETCH_SCRIPT, "--source", "tpu-sync-readme", "--dry-run"
+        )
+        self.assertEqual(res_tpu_sync.returncode, 0, res_tpu_sync.stderr)
+        self.assertIn(
+            "https://raw.githubusercontent.com/google/tpu-sync/main/README.md",
+            res_tpu_sync.stdout,
+        )
+
+        res_ml_drift = run_cli(
+            FETCH_SCRIPT, "--source", "ml-drift-readme", "--dry-run"
+        )
+        self.assertEqual(res_ml_drift.returncode, 0, res_ml_drift.stderr)
+        self.assertIn(
+            "https://raw.githubusercontent.com/google-ai-edge/ml-drift/main/README.md",
+            res_ml_drift.stdout,
+        )
+
+        res_llmd = run_cli(
+            FETCH_SCRIPT, "--source", "llm-d-readme", "--dry-run"
+        )
+        self.assertEqual(res_llmd.returncode, 0, res_llmd.stderr)
+        self.assertIn(
+            "https://raw.githubusercontent.com/llm-d/llm-d/main/README.md",
+            res_llmd.stdout,
+        )
 
         res_chg = run_cli(FETCH_SCRIPT, "--changelog", "jax", "--dry-run")
         self.assertEqual(res_chg.returncode, 0, res_chg.stderr)

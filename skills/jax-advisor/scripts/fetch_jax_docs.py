@@ -73,7 +73,7 @@ DOCS_SOURCES: dict[str, DocSource] = {
         key="cloud-tpu-overview",
         url="https://docs.cloud.google.com/tpu/docs/intro-to-tpu.md.txt",
         category="tpu-docs",
-        description="Google Cloud TPU hardware overview in Markdown (v6e, Ironwood, TPU 8t/8i).",
+        description="Google Cloud TPU hardware overview in Markdown (v6e, Ironwood, TPU 8t/8i/8tx/8i Max).",
     ),
     "shardy-docs": DocSource(
         key="shardy-docs",
@@ -105,6 +105,12 @@ DOCS_SOURCES: dict[str, DocSource] = {
         category="edge",
         description="Google AI Edge LiteRT on-device inference runtime README.",
     ),
+    "ml-drift-readme": DocSource(
+        key="ml-drift-readme",
+        url="https://raw.githubusercontent.com/google-ai-edge/ml-drift/main/README.md",
+        category="edge",
+        description="Google AI Edge ML Drift cross-platform on-device GPU inference engine README.",
+    ),
     "maxtext-agents": DocSource(
         key="maxtext-agents",
         url="https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/main/AGENTS.md",
@@ -122,6 +128,18 @@ DOCS_SOURCES: dict[str, DocSource] = {
         url="https://raw.githubusercontent.com/openxla/tokamax/main/README.md",
         category="kernels",
         description="OpenXLA Tokamax kernel library README (Attention, MoE, MLA, DeltaNet).",
+    ),
+    "tpu-sync-readme": DocSource(
+        key="tpu-sync-readme",
+        url="https://raw.githubusercontent.com/google/tpu-sync/main/README.md",
+        category="serving",
+        description="Google TPU Sync native C++ KV cache tiering and RL weight transfer README.",
+    ),
+    "llm-d-readme": DocSource(
+        key="llm-d-readme",
+        url="https://raw.githubusercontent.com/llm-d/llm-d/main/README.md",
+        category="serving",
+        description="llm-d Kubernetes-native distributed LLM inference control plane README.",
     ),
     "vllm-jax-readme": DocSource(
         key="vllm-jax-readme",
