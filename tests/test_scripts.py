@@ -359,6 +359,7 @@ class TestAuditJaxProject(unittest.TestCase):
                 "import flax.linen as nn\n"
                 "from transformers import FlaxAutoModel, FlaxPreTrainedModel\n"
                 "from jax.experimental import host_callback, pallas, shard_map, jax2tf\n"
+                "from jax.experimental import export as exp_export\n"
                 "from jax.lib import xla_client\n\n"
                 'jax.config.update("jax_use_shardy_partitioner", False)\n'
                 "key = jax.random.PRNGKey(0)\n"
@@ -367,7 +368,8 @@ class TestAuditJaxProject(unittest.TestCase):
                 'xla_client.register_custom_call_target("my_op", object())\n'
                 "fn = jax2tf.convert(lambda x: x)\n"
                 "p_call = pallas.pallas_call\n"
-                "s_map = shard_map.shard_map\n",
+                "s_map = shard_map.shard_map\n"
+                "_ = exp_export.export\n",
                 encoding="utf-8",
             )
             (repo / "train.sh").write_text(
@@ -403,6 +405,7 @@ class TestAuditJaxProject(unittest.TestCase):
                 "API-008",
                 "API-009",
                 "API-010",
+                "API-011",
             }
             self.assertTrue(
                 expected_rules.issubset(found_rules),
@@ -450,6 +453,7 @@ class TestAuditJaxProject(unittest.TestCase):
             (repo / "train.py").write_text(
                 "import jax\n"
                 "import jax.numpy as jnp\n"
+                "from jax import export\n"
                 "from jax.sharding import Mesh, NamedSharding, PartitionSpec as P\n"
                 "from flax import nnx\n"
                 "import optax\n"
@@ -462,7 +466,7 @@ class TestAuditJaxProject(unittest.TestCase):
                 "    key = jax.random.key(42)\n"
                 "    ref = jax.new_ref(jnp.zeros((4,)))\n"
                 "    jax.debug.callback(lambda v: None, ref[...])\n"
-                "    _ = (jax.jit, jax.shard_map, jax.pallas, jax.ffi, key)\n"
+                "    _ = (jax.jit, jax.shard_map, jax.pallas, jax.ffi, export, key)\n"
                 "    _ = (Mesh, NamedSharding, P, optax, ocp, grain)\n",
                 encoding="utf-8",
             )
@@ -480,6 +484,7 @@ class TestAuditJaxProject(unittest.TestCase):
                 "orbax",
                 "orbax.checkpoint.v1",
                 "grain",
+                "jax.export",
                 "jax.pallas",
                 "jax.shard_map",
                 "jax.ffi",
@@ -518,6 +523,7 @@ class TestFetchJaxDocs(unittest.TestCase):
         self.assertEqual(res_text.returncode, 0, res_text.stderr)
         self.assertIn("nvidia-jax-toolbox", res_text.stdout)
         self.assertIn("cloud-tpu-jax-ai-stack", res_text.stdout)
+        self.assertIn("stablehlo-docs", res_text.stdout)
 
         res_json = run_cli(FETCH_SCRIPT, "--list", "--json")
         self.assertEqual(res_json.returncode, 0, res_json.stderr)
@@ -529,6 +535,10 @@ class TestFetchJaxDocs(unittest.TestCase):
                 "cloud-tpu-jax-ai-stack",
                 "cloud-tpu-overview",
                 "shardy-docs",
+                "stablehlo-docs",
+                "stablehlo-readme",
+                "xla-serving-readme",
+                "litert-readme",
                 "maxtext-agents",
                 "jax-tpu-embedding-agents",
                 "tokamax-readme",

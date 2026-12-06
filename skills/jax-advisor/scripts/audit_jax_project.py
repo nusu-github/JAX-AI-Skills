@@ -105,6 +105,10 @@ RULE_RECOMMENDATIONS = {
         "Legacy XLA custom call registration (register_custom_call_target) is "
         "superseded by jax.ffi (jax.ffi.register_ffi_target / jax.ffi.ffi_call)."
     ),
+    "API-011": (
+        "jax.experimental.export is deprecated. Migrate to top-level jax.export "
+        "for portable StableHLO bytecode serialization (calling convention v10)."
+    ),
 }
 
 EOL_PACKAGES = frozenset(
@@ -494,6 +498,8 @@ def _check_canonical_symbol(
         modern_signals.add("jax.pallas")
     elif symbol == "jax.shard_map" or symbol.startswith("jax.shard_map."):
         modern_signals.add("jax.shard_map")
+    elif symbol == "jax.export" or symbol.startswith("jax.export."):
+        modern_signals.add("jax.export")
     elif symbol == "qwix" or symbol.startswith("qwix."):
         modern_signals.add("qwix")
     elif symbol == "tokamax" or symbol.startswith("tokamax."):
@@ -568,6 +574,19 @@ def _check_canonical_symbol(
                 line=line_no,
                 match=raw_match,
                 recommendation=RULE_RECOMMENDATIONS["API-004"],
+            )
+        )
+    elif symbol == "jax.experimental.export" or symbol.startswith(
+        "jax.experimental.export."
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-011",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-011"],
             )
         )
     elif symbol == "jax.pmap" or symbol.startswith("jax.pmap."):

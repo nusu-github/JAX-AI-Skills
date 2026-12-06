@@ -31,7 +31,8 @@ dependencies = [
 
 ### 2.2 Infrastructure, Compilers, Runtimes & Hardware
 
-- **OpenXLA & PJRT**: `JAX Graph -> StableHLO (+ Shardy) -> HLO -> LLO -> Machine Code`. PJRT plugin architecture abstracts Cloud TPU, NVIDIA GPU (CUDA 12.9-13.x), AMD ROCm, and Intel GPU.
+- **OpenXLA & PJRT**: `JAX Graph -> StableHLO (+ Shardy) -> HLO -> LLO -> Machine Code`. PJRT plugin architecture (`pjrt_c_api.h`) abstracts Cloud TPU, NVIDIA GPU (CUDA 12.9-13.x), AMD ROCm, and Intel GPU, and enables direct Python-free C++/Rust/Go binaries.
+- **StableHLO (`https://openxla.org/stablehlo`, `openxla/stablehlo`)**: Versioned MLIR opset (~100 specified ops, VHLO bytecode serialization, shape refinement, reference interpreter, `linalg`/`tosa` lowerings) providing **5-year backward / 2-year forward compatibility** for portable compiler targets (XLA, XSE, IREE, LiteRT). Combine with top-level **`jax.export`** (6-month backward / 3-week forward `jaxlib` compatibility when custom calls are present).
 - **Pathways**: Google DeepMind single-controller distributed runtime managing tens to hundreds of thousands of chips across multi-pod/DCN boundaries from one Python client, providing automatic preemption recovery and Megascale XLA integration.
 
 | Accelerator | Generation / Timeline | Peak / Key Capabilities | Best-Fit Workloads | Ecosystem Entry Point |
@@ -61,8 +62,8 @@ dependencies = [
 | **Lightweight Research Models** | **Bonsai** (`jax-ml/bonsai`) | Hackable Flax NNX implementations (Gemma 3, Qwen 3, Mamba-2, DINOv3); primary research alternative after HF `transformers` v5 dropped Flax. |
 | **Post-Training & RL** | **Tunix** (`google-tunix>=0.1.8`) | Decouples RL algorithms from Pathways infra; SFT, LoRA/QLoRA (Qwix), DPO, PPO, **GRPO, GSPO**, distillation, **Agentic RL** (multi-turn environments, tool use, async rollouts), Gemma 4, Splash Attention, MoE. |
 | **LLM Serving** | **vLLM-JAX** / **SGLang-JAX** | `vllm-project/vllm-jax` (split Oct 2026 from `tpu-inference` alongside `vllm-torchtpu`) provides vLLM CLI/API, PagedAttention, Continuous Batching, Pallas Ragged Paged Attention; `sgl-project/sglang-jax` provides LMSYS-led JAX/TPU serving. *(JetStream archived Feb 1, 2026.)* |
-| **Non-LLM / Unary Serving** | **Orbax Serialization + NSE** | Exports compute graph as **StableHLO** and weights as **TensorStore** for Python-free C++ binary serving via **Neptune Serving Engine (NSE)** (PJRT-based) for recommenders, diffusion, vision, super-resolution. |
-| **Edge / On-Device** | **Qwix ODML + LiteRT** | Quantized mobile/embedded deployment replacing `jax2tf` paths. |
+| **Non-LLM / Unary Python-Free Serving** | **XLA Serving Engine (`XSE` / NSE) + Orbax Serialization** | `openxla/xla-serving` (open-sourced Nov 2026; evolved from Neptune Serving Engine): `xla-saved-model` exports **StableHLO** + **TensorStore** for Python-free C++ PJRT servers with dynamic batching and AOT. For standalone C++/Rust/Go binaries, use **Direct PJRT C API** (AOT `.pjrt` or StableHLO `PJRT_Client_Compile`). |
+| **Edge / On-Device** | **Qwix ODML + LiteRT / LiteRT-LM**, **IREE** | Mobile/NPU/Web quantized `.tflite` via `ai_edge_jax` (**LiteRT / LiteRT-LM**), or `jax.export` StableHLO -> `iree-compile` `.vmfb` + C `iree-runtime` (**IREE**) for Vulkan/Metal/RISC-V. |
 
 ## 3. Vetted Active External Ecosystem (`awesome-jax` Verified)
 
@@ -92,12 +93,12 @@ dependencies = [
 - **Model & Sharding**: **Flax NNX** (or **Equinox**) + **Shardy** with **Explicit Sharding** (`AxisType.Explicit`) and `jax.shard_map` where manual collectives are required; **Optax** + **Orbax v1** + **Grain**.
 - **Kernels & Precision**: **Qwix** (`fp8` / **NVFP4** on Blackwell) -> **Tokamax** (Attention / MoE) -> **NVIDIA CuTe DSL** (`cutlass.jax.cutlass_call`) or **`jax.ffi`** for custom GPU kernels.
 
-### Architecture C: SciML, Differentiable Simulation & Unary Serving
+### Architecture C: SciML, Differentiable Simulation & Python-Free Unary Serving
 - **Model & Solvers**: **Equinox** + **Diffrax** (ODE/SDE/CDE) + **Optimistix** + **Lineax** + **jaxtyping** (or **NumPyro** / **BlackJAX** / **MuJoCo MJX**).
 - **Verification**: **Chex** test suites (`assert_trees_all_close`, fake multi-device meshes) + **Treescope** structure visualization.
-- **Deployment**: Export deterministic inference graph via **Orbax Serialization** (**StableHLO** + **TensorStore**) into **Neptune Serving Engine (NSE)** for Python-free C++ serving.
+- **Deployment**: Export deterministic inference graph via `jax.export` / **Orbax Serialization** (**StableHLO** + **TensorStore**) into **XLA Serving Engine (`XSE` / NSE)** for Python-free C++ serving, or compile directly for standalone C++/Rust/Go **Direct PJRT C API** runtimes.
 
 ### Architecture D: Post-Transformers-v5 Open-Weights Adaptation & Edge
 - **Path 1 (Native JAX)**: Download **Safetensors** weights -> load via **Orbax v1** `CheckpointLayout` into **Bonsai**, **EasyDeL**, **MaxText**, or **Keras 3** (verifying Linear transpose and QKV/RoPE conventions).
 - **Path 2 (Zero-Rewrite PyTorch)**: Run upstream PyTorch HF model code on TPU/JAX via **`torchax`**.
-- **Quantization & Edge**: Apply **Qwix** PTQ / QAT / QLoRA -> deploy server-side with **vLLM-JAX** / **NSE**, or on-device with **Qwix ODML + LiteRT**.
+- **Quantization & Edge**: Apply **Qwix** PTQ / QAT / QLoRA -> deploy server-side with **vLLM-JAX** / **XSE (NSE)**, on mobile/NPU/Web with **Qwix ODML + LiteRT / LiteRT-LM**, or on Vulkan/Metal/RISC-V with **StableHLO -> IREE**.

@@ -11,10 +11,12 @@ Choose the serving runtime that matches workload control flow (autoregressive to
 | **LLM / VLM Serving (OpenAI API, PagedAttention)** | **vLLM-JAX** (`vllm-project/vllm-jax`) | JAX (`MaxText` / `Bonsai` / Safetensors) | Continuous batching, Pallas Ragged Paged Attention, GKE TPU recipes |
 | **LLM / VLM Serving (Multi-turn prefix sharing, MoE)** | **SGLang-JAX** (`sgl-project/sglang-jax`) | Native JAX/TPU (`Qwen3`, `DeepSeek`, `Gemma`) | Radix Tree KV cache, FlashAttention, TP, multimodal (`Wan`, `Qwen-VL`) |
 | **PyTorch LLM on Cloud TPU (Unmodified model)** | **vLLM-TorchTPU** (`vllm-project/vllm-torchtpu`) | PyTorch HF model + Safetensors | Zero JAX rewrite; shares TPU lowering ecosystem with `vllm-jax` |
-| **Non-LLM / Unary (Recommenders, Diffusion, Vision)** | **Orbax Serialization + Neptune Serving Engine (NSE)** | **StableHLO** graph + **TensorStore** weights | Python-free C++ PJRT binary, fast parallel loading, built-in batching |
-| **Mobile / Edge / Embedded** | **Qwix ODML + `ai_edge_jax` -> LiteRT** | Full-integer `.tflite` flatbuffer | Fusion-aware static-range QAT, hardware NPU/DSP delegation |
+| **Non-LLM / Unary Server (Recommenders, Diffusion, Vision)** | **XLA Serving Engine (`XSE`, `openxla/xla-serving`; formerly NSE) + Orbax** | **StableHLO** (`xla-saved-model`) + **TensorStore** weights | Python-free C++ PJRT binary, fast parallel loading, dynamic batching, AOT |
+| **Standalone Native Binary (C++ / Rust / Go)** | **Direct PJRT C API (`pjrt_c_api.h`)** | **AOT `.pjrt`** or **StableHLO** (`PJRT_Client_Compile`) | Zero Python/serving framework; ms AOT deserialize or portable StableHLO |
+| **Mobile / Edge / NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT / LiteRT-LM** | Full-integer `.tflite` flatbuffer | Static-range QAT, hardware NPU/DSP/WebGPU delegates, on-device KV cache |
+| **Vulkan / Metal / Embedded / RISC-V** | **`jax.export` (StableHLO) -> IREE (`iree-compile`)** | `.vmfb` + C `iree-runtime` | Tiny C VM/HAL runtime where XLA/PJRT plugins are not available |
 
-> **Retired Runtimes (Do NOT Use)**: **JetStream** was archived read-only on **February 1, 2026** (`vllm-jax` / `sglang-jax` replace it). **`jax2tf -> TF Serving`** is deprecated in favor of **Orbax Serialization + NSE** (server) and **Qwix ODML + LiteRT** (edge).
+> **Retired Runtimes (Do NOT Use)**: **JetStream** was archived read-only on **February 1, 2026** (`vllm-jax` / `sglang-jax` replace it). **`jax2tf -> TF Serving`** is deprecated in favor of **XSE (NSE) + Orbax Serialization** or **Direct PJRT C API** (server) and **Qwix ODML + LiteRT** or **IREE** (edge). See [export-stablehlo-pythonless.md](export-stablehlo-pythonless.md) for deep `jax.export`, StableHLO, PJRT C API, and IREE workflows.
 
 ---
 
@@ -62,18 +64,20 @@ Combine **Qwix PTQ** (`int8`, `fp8`, `int4`, plus KV-cache quantization) with **
 
 ---
 
-## 3. Non-LLM / Unary Production Serving: Orbax Serialization + NSE
+## 3. Non-LLM / Unary & Python-Free Production Serving: XSE (NSE) + Orbax
 
 For models without token-by-token KV-cache scheduling—such as **recommender systems (DLRM / SparseCore embeddings)**, **diffusion models (`MaxDiffusion`)**, **vision backbones**, and **super-resolution**—avoid running a Python server or converting through `jax2tf`.
 
-### 3.1 Architecture & Capabilities
+### 3.1 XLA Serving Engine (`XSE`, `openxla/xla-serving`) & Orbax Serialization
 
-1. **Orbax Serialization Library**:
+1. **Orbax Serialization / `xla-saved-model`**:
    - Serializes the compiled JAX computation graph natively as **StableHLO** (via `jax.export` / `orbax.export`)—zero TensorFlow graph translation.
    - Stores model parameters in **TensorStore** (with OCDBT sharding for large models), enabling parallel, direct-to-device checkpoint loading.
-2. **Neptune Serving Engine (NSE)**:
-   - Deploys as a **Python-free C++ binary** executing directly on **PJRT** (single-host or multi-host TPU/GPU).
-   - Provides built-in request batching, high-throughput concurrent inference, multi-version model management/hot-swap, and low-jitter tail latency.
+2. **XLA Serving Engine (XSE, open-sourced Nov 2026; evolved from Neptune Serving Engine / NSE)**:
+   - Deploys as a **Python-free C++ binary/container** executing directly on **PJRT** (single-host or multi-host TPU/GPU/CPU).
+   - Provides built-in dynamic batching, model warmup, ahead-of-time compilation, `CompositeProcessor` host pre/post-processing, multi-version hot-swap, and low-jitter tail latency.
+3. **Standalone Native Binaries via Direct PJRT C API**:
+   - When embedding inference inside C++, Rust, or Go apps without a serving daemon, load the PJRT plugin via `dlopen` -> `GetPjRtApi()` -> either `PJRT_Executable_DeserializeAndLoad` (AOT `executable.pjrt`) or `PJRT_Client_Compile` (portable StableHLO bytecode). See [export-stablehlo-pythonless.md](export-stablehlo-pythonless.md).
 
 ```python
 import jax
@@ -98,14 +102,14 @@ export_mgr = ExportManager(
         )
     ],
 )
-export_mgr.save("/tmp/orbax_serving_bundle")  # Consumed directly by NSE C++ binary
+export_mgr.save("/tmp/orbax_serving_bundle")  # Consumed directly by XSE / NSE C++ binary
 ```
 
 ---
 
-## 4. Edge & On-Device Deployment: Qwix ODML + LiteRT
+## 4. Edge & On-Device Deployment: Qwix ODML + LiteRT / LiteRT-LM & IREE
 
-Edge runtimes (mobile CPUs, GPUs, NPUs) often lack floating-point matrix units and require **static-range integer quantization** across every operator, plus operator fusion (e.g., `matmul + add + relu`).
+Edge runtimes (mobile CPUs, GPUs, NPUs) often lack floating-point matrix units and require **static-range integer quantization** across every operator, plus operator fusion (e.g., `matmul + add + relu`). For on-device LLMs, pair **LiteRT** with **LiteRT-LM** (KV cache, tokenization, streaming); for **Vulkan, Metal, or RISC-V/embedded** targets outside Google AI Edge, compile `jax.export` **StableHLO** via **IREE** (`iree-compile` -> `.vmfb`).
 
 ```python
 import ai_edge_jax
@@ -142,5 +146,5 @@ litert_model.export("/tmp/model_int8.tflite")
 | Legacy Pattern | 2026 Status | Migration Steps |
 | :--- | :--- | :--- |
 | **JetStream** | **Archived** (Feb 1, 2026, read-only) | Export weights to Safetensors or Orbax v1 -> launch on **`vllm-jax`** (OpenAI API / GKE TPU) or **`sglang-jax`** (Radix prefix caching). |
-| **`jax2tf` -> TF Serving** | **Legacy detour** | Export StableHLO + TensorStore via **Orbax Serialization** -> deploy on **Neptune Serving Engine (NSE)** C++ binary (or **Qwix ODML + LiteRT** for mobile). |
-| **Custom FastAPI + Python `jax.jit` server** | Prototype-only | Fine for internal demos; move to **vLLM-JAX / SGLang-JAX** (LLMs) or **NSE** (unary) for GIL-free batching, KV paging, and multi-host PJRT. |
+| **`jax2tf` -> TF Serving** | **Legacy detour** | Export StableHLO + TensorStore via `jax.export` / **Orbax Serialization** -> deploy on **XLA Serving Engine (XSE / NSE)** or **Direct PJRT C API** (server), or **Qwix ODML + LiteRT** / **IREE** (edge). |
+| **Custom FastAPI + Python `jax.jit` server** | Prototype-only | Fine for internal demos; move to **vLLM-JAX / SGLang-JAX** (LLMs), **XSE (NSE)** (unary server), or **Direct PJRT C API** (embedded native binary) for GIL-free batching and low tail latency. |

@@ -1,38 +1,43 @@
 ---
 name: jax-serving-interop
 description: >-
-  Deploys JAX models to production and bridges PyTorch or Hugging Face
-  workflows via vLLM-JAX, SGLang-JAX, Orbax Serialization with Neptune Serving
-  Engine (NSE), Qwix ODML + LiteRT, Safetensors via Orbax CheckpointLayout,
-  Bonsai, MaxText, EasyDeL, torchax, and Keras 3. Use for LLM, unary, or edge
-  serving and post-Transformers-v5 weight loading. Do not use for stack audits
-  (use jax-advisor), Shardy/shard_map (use jax-core-sharding), training loops
-  (use jax-training-stack), or custom kernels/profiling (use jax-kernels-perf).
+  Deploys JAX models to production and bridges PyTorch/Hugging Face workflows via
+  jax.export (StableHLO), vLLM-JAX, SGLang-JAX, XLA Serving Engine (XSE/NSE),
+  direct PJRT C API runtimes (C++/Rust/Go), Qwix ODML + LiteRT/LiteRT-LM, IREE,
+  Safetensors via Orbax CheckpointLayout, Bonsai, MaxText, EasyDeL, torchax, and
+  Keras 3. Use for LLM, unary Python-free, or edge serving and post-Transformers-v5
+  weight loading. Do not use for stack audits (use jax-advisor), Shardy/shard_map
+  (use jax-core-sharding), training loops (use jax-training-stack), or custom
+  kernels/profiling (use jax-kernels-perf).
 license: Apache-2.0
 ---
 
-# JAX Production Serving & PyTorch / HF Interop (2026)
+# JAX Export, Serving, Edge & PyTorch / HF Interop (2026)
 
-Deploy JAX models across TPU, GPU, and edge targets while navigating the post-Transformers-v5, post-JetStream ecosystem cleanly.
+Export portable **StableHLO** artifacts with `jax.export`, deploy Python-free server or edge runtimes across TPU, GPU, mobile, and Vulkan/Metal, and handle post-Transformers-v5, post-JetStream model interoperability cleanly.
 
 ## 1. Critical Ecosystem Guardrails (2026)
 
 - **JetStream Is Archived**: `JetStream` became **read-only on February 1, 2026**. Never recommend JetStream for new LLM deployments—use **vLLM-JAX** or **SGLang-JAX**.
 - **`transformers` v5 Dropped Flax**: Hugging Face `transformers` v5 (December 2025) removed all `Flax*` (`FlaxAutoModel`, etc.) and `TF*` classes. Load open weights directly via **Safetensors** into native JAX models or run PyTorch HF definitions with **`torchax`** / **`vllm-torchtpu`**.
-- **Retire `jax2tf -> TF Serving`**: Replace legacy TensorFlow SavedModel serving detours with **Orbax Serialization + Neptune Serving Engine (NSE)** on servers and **Qwix ODML + LiteRT** on edge devices.
+- **Use Top-Level `jax.export` (Never `jax.experimental.export` or Raw IR Archival)**: Use `jax.export` for **StableHLO** serialization (6-month backward / 3-week forward `jaxlib` compatibility; 5-year / 2-year for pure StableHLO bytecode). Never archive raw `jax.jit(f).lower(...).compiler_ir()`.
+- **Retire `jax2tf -> TF Serving`**: Replace legacy TensorFlow SavedModel serving detours with **XLA Serving Engine (XSE / NSE, `openxla/xla-serving`)** or **Direct PJRT C API** binaries on servers, and **Qwix ODML + LiteRT** or **StableHLO -> IREE** on edge devices.
 - **Packaging Guardrail**: Pin individual packages (`jax==0.12.1`, `orbax-checkpoint>=0.11.40`) instead of the frozen `jax-ai-stack==2025.10.28` metapackage.
 
-## 2. Serving & Interop Decision Tree
+## 2. Export, Serving & Interop Decision Tree
 
 ```text
-What are you deploying or bridging?
- ├── Production Serving
+What are you exporting, deploying, or bridging?
+ ├── Model Export & Python-Free / Edge Serving
  │    ├── Autoregressive LLM / VLM (Continuous Batching, KV Cache)
  │    │    ├── Standard OpenAI/vLLM ecosystem + PagedAttention ──▶ vLLM-JAX (vllm-project/vllm-jax)
  │    │    ├── Radix Tree prefix caching / Qwen3 / DeepSeek ──────▶ SGLang-JAX (sgl-project/sglang-jax)
  │    │    └── Unmodified PyTorch LLM weights/code on TPU ────────▶ vLLM-TorchTPU (vllm-project/vllm-torchtpu)
- │    ├── Non-LLM / Unary (Recommenders, Diffusion, Vision, SR) ──▶ Orbax Serialization (StableHLO+TensorStore) + NSE
- │    └── Mobile / Embedded / Edge (Android, iOS, MCU) ───────────▶ Qwix ODML + ai_edge_jax -> LiteRT (.tflite)
+ │    ├── Portable MLIR IR / Cross-Compiler Archival ─────────────▶ jax.export -> StableHLO bytecode (VHLO)
+ │    ├── Python-Free Server Unary (Recommenders, Diffusion, SR) ─▶ XLA Serving Engine (XSE / NSE) + Orbax/TensorStore
+ │    ├── Standalone Native C++ / Rust / Go Binary ───────────────▶ Direct PJRT C API (AOT .pjrt or StableHLO compile)
+ │    ├── Mobile / Embedded / NPU / Web (Android, iOS, MCU) ──────▶ Qwix ODML + ai_edge_jax -> LiteRT / LiteRT-LM
+ │    └── Vulkan / Metal / Desktop / RISC-V NPU AOT ──────────────▶ jax.export (StableHLO) -> IREE (.vmfb)
  └── PyTorch / Hugging Face Interop (Post-Transformers v5)
       ├── Research / hackable pure Flax NNX models ───────────────▶ Bonsai (jax-ml/bonsai) + Safetensors
       ├── Production-scale pretraining/inference models ──────────▶ MaxText / MaxDiffusion + Safetensors
@@ -41,32 +46,37 @@ What are you deploying or bridging?
       └── Multi-backend portable models (JAX/Torch/TF) ───────────▶ Keras 3 (KERAS_BACKEND=jax + keras.distribution)
 ```
 
-## 3. Production Serving Quick-Starts
+## 3. Export & Production Serving Quick-Starts
 
-### 3.1 LLM Serving: vLLM-JAX & SGLang-JAX
+### 3.1 Portable Export with `jax.export` & StableHLO
 
-- **vLLM-JAX (`vllm-project/vllm-jax`)**: Reorganized from `tpu-inference` in **October 2026** into `vllm-jax` (JAX models) and `vllm-torchtpu` (PyTorch models). Uses standard vLLM CLI/OpenAI API, Continuous Batching, PagedAttention, and Pallas Ragged Paged Attention (`batched_ragged_paged_attention`) on TPU v6e, v7 Ironwood, and TPU 8i.
-- **SGLang-JAX (`sgl-project/sglang-jax`)**: LMSYS-led native JAX/TPU engine featuring Radix Tree KV-cache prefix sharing (ideal for multi-turn/agentic prompts), FlashAttention, Tensor Parallelism, and multimodal support (`Wan 2.1/2.2`, `Qwen2.5-VL`).
+```python
+import jax
+import jax.numpy as jnp
+from jax import export
 
-```bash
-# Serve via vLLM-JAX with standard OpenAI-compatible HTTP endpoint
-uv pip install vllm-tpu
-vllm serve "meta-llama/Llama-3.1-8B" --tensor_parallel_size=4 --max-model-len=4096
+b = export.symbolic_shape("b", constraints=["b >= 1"])[0]
+exp = export.export(jax.jit(model_apply), platforms=("cpu", "cuda", "tpu"))(
+    params_spec, jax.ShapeDtypeStruct((b, 224, 224, 3), jnp.float16)
+)
+vhlo_bytes = exp.mlir_module_serialized  # Portable StableHLO bytecode
+blob = exp.serialize(vjp_order=0)        # Full Exported FlatBuffers bundle
 ```
 
-### 3.2 Non-LLM / Unary Serving: Orbax Serialization + NSE
+### 3.2 LLM Serving: vLLM-JAX & SGLang-JAX
 
-For recommenders, diffusion (`MaxDiffusion`), vision, and super-resolution, serialize the compiled graph as **StableHLO** (`jax.export` / `orbax.export`) and weights in **TensorStore**. **Neptune Serving Engine (NSE)** runs the artifact as a Python-free **C++ binary** over **PJRT**, providing fast parallel weight loading, concurrent built-in batching, multi-version hosting, and single/multi-host TPU or GPU serving.
+- **vLLM-JAX (`vllm-project/vllm-jax`)**: Split from `tpu-inference` in **October 2026** alongside `vllm-torchtpu`. Provides OpenAI-compatible HTTP/gRPC endpoints, Continuous Batching, and Pallas Ragged Paged Attention on TPU v6e, v7 Ironwood, and TPU 8i.
+- **SGLang-JAX (`sgl-project/sglang-jax`)**: LMSYS-led native JAX/TPU engine with Radix Tree KV prefix sharing and multimodal support (`Wan 2.1/2.2`, `Qwen2.5-VL`).
 
-### 3.3 Edge Serving: Qwix ODML + LiteRT
+### 3.3 Python-Free Unary & Native Serving: XSE (NSE), Direct PJRT, LiteRT & IREE
 
-Run `qwix.OdmlQatProvider(rules, strict=True)` -> `qwix.OdmlConversionProvider(rules, params, quant_stats)` -> `ai_edge_jax.convert(..., _litert_converter_flags={"_experimental_strict_qdq": True})` to export full-integer `.tflite` models for LiteRT.
+- **XLA Serving Engine (XSE, `openxla/xla-serving`, open-sourced Nov 2026; evolved from Neptune Serving Engine / NSE)**: Pairs `xla-saved-model` / Orbax Serialization (**StableHLO** + **TensorStore**) with a **Python-free C++ PJRT server** featuring dynamic batching, warmup, AOT compilation, and `CompositeProcessor` host pre/post-processing.
+- **Direct PJRT C API (`pjrt_c_api.h`) in C++ / Rust / Go**: `dlopen` `xla_cuda_plugin.so` / CPU / `libtpu.so` -> `GetPjRtApi()` -> either load AOT `executable.pjrt` via `PJRT_Executable_DeserializeAndLoad` (ms startup, hardware-pinned) or compile portable StableHLO via `PJRT_Client_Compile`.
+- **Edge & Cross-Backend**: Use **Qwix ODML (`OdmlQatProvider` -> `OdmlConversionProvider`) + `ai_edge_jax.convert`** -> **LiteRT / LiteRT-LM** (`.tflite` for mobile/NPU/Web), or **`iree-compile`** lowering `jax.export` StableHLO -> `.vmfb` + C **`iree-runtime`** for Vulkan, Metal, and embedded/RISC-V targets.
 
 ## 4. Post-Transformers-v5 Interop Quick-Starts
 
 ### 4.1 Direct Safetensors Loading via Orbax v1
-
-Use `orbax.checkpoint.v1` (`ocp`) with `ocp.options.CheckpointLayout.SAFETENSORS` (including async loading `load_pytree_async` in `0.11.40+`) to map Safetensors directly onto sharded `jax.ShapeDtypeStruct` targets:
 
 ```python
 from orbax.checkpoint import v1 as ocp
@@ -75,30 +85,27 @@ with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
   state = ocp.load("model.safetensors", abstract_sharded_state)
 ```
 
-### 4.2 Minimal-Edit PyTorch on JAX/TPU (`torchax`) & Keras 3
+### 4.2 Minimal-Edit PyTorch on JAX/TPU (`torchax`)
 
 ```python
-import torch
-import torchax
+import torch, torchax
 from torchax.interop import JittableModule
 
-# Run existing PyTorch / HF modules on TPU/GPU via JAX arrays (__torch_dispatch__)
 torchax.enable_globally()
-model = build_pytorch_model().to("jax")
-jitted_model = JittableModule(model)
+jitted_model = JittableModule(build_pytorch_model().to("jax"))
 out = jitted_model(torch.randn(4, 128, device="jax"))
 ```
 
 ## 5. Weight Mapping & Serving Anti-Pattern Checklist
 
-When converting PyTorch / Safetensors weights to Flax NNX / JAX, verify every tensor with a deterministic golden-batch parity test (`max_abs_diff`, `cosine_similarity`, top-1 token match):
-- **Linear / Dense kernels**: PyTorch stores `(out_features, in_features)`; Flax NNX stores `(in_features, out_features)` — **transpose `.T`**.
-- **Convolutions**: PyTorch uses `NCHW` `(C_out, C_in, kH, kW)`; JAX/Flax uses `NHWC` `(kH, kW, C_in, C_out)` — **transpose `(2, 3, 1, 0)`**.
-- **Attention QKV & RoPE**: Check fused `qkv_proj` vs split `q`/`k`/`v`, GQA `num_kv_heads` broadcast order, and **split-half vs. interleaved RoPE** (Llama/HF split-half vs. DeepSeek/RoFormer even-odd pairs).
-- **Norms & Tied Heads**: Verify RMSNorm `+1` offset (Gemma vs. Llama) and untied vs. tied embedding transposition (`(vocab, hidden)` vs. `(hidden, vocab)`).
-- **Never deploy JetStream or `jax2tf -> TF Serving`** for new services; never call `FlaxAutoModel` under `transformers>=5.0`.
+Verify converted PyTorch/Safetensors weights with golden-batch parity (`max_abs_diff`, `cosine_similarity`, top-1 match):
+- **Linear / Dense**: PyTorch `(out, in)` vs. Flax NNX `(in, out)` — **transpose `.T`**.
+- **Convolutions**: PyTorch `NCHW` `(C_out, C_in, kH, kW)` vs. JAX/Flax `NHWC` `(kH, kW, C_in, C_out)` — **transpose `(2, 3, 1, 0)`**.
+- **Attention QKV & RoPE**: Check fused `qkv_proj` vs. split `q/k/v`, GQA broadcast order, and **split-half vs. interleaved RoPE**; check RMSNorm `+1` offset (Gemma vs. Llama) and tied embedding transposition.
+- **Never deploy JetStream or `jax2tf -> TF Serving`** for new services; never call `FlaxAutoModel` under `transformers>=5.0`; never use deprecated `jax.experimental.export`.
 
 ## 6. Deep-Dive Reference Guides
 
-- [serving-architectures.md](references/serving-architectures.md): **vLLM-JAX** vs **SGLang-JAX**, **Orbax Serialization + NSE**, **Qwix ODML + LiteRT**, TPU **8i / Ironwood / v6e** sizing, and **JetStream / `jax2tf` migration**.
+- [export-stablehlo-pythonless.md](references/export-stablehlo-pythonless.md): **OpenXLA StableHLO** guarantees (5yr/2yr), **`jax.export`** polymorphism & `jaxlib` windows (6mo/3wk), **XLA Serving Engine (XSE/NSE)**, **Direct PJRT C API** (C++/Rust/Go AOT & StableHLO), **LiteRT/LiteRT-LM**, and **IREE**.
+- [serving-architectures.md](references/serving-architectures.md): **vLLM-JAX** vs **SGLang-JAX**, **XSE/NSE**, **Qwix ODML + LiteRT**, TPU **8i / Ironwood / v6e** sizing, and **JetStream / `jax2tf` migration**.
 - [pytorch-hf-interop.md](references/pytorch-hf-interop.md): Post-Transformers-v5 playbook — **Orbax `options.CheckpointLayout.SAFETENSORS`**, PyTorch->JAX weight mapping & parity harness, **Bonsai**, **MaxText**, **EasyDeL**, **`torchax`**, and **Keras 3**.

@@ -19,11 +19,12 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 | **Flax Linen (`flax.linen`)** | `API-008` | **Maintenance mode** (split docs; avoid in new code) | **Flax NNX** (`flax.nnx`); migrate incrementally via **`flax.nnx.bridge`**. |
 | **Trax / Objax / Elegy** | `DEPS-002` | **Stalled / Legacy** | **Flax NNX**, **Equinox**, or **Keras 3** (for Keras-style workflows). |
 | **T5X / Pax (`paxml`) / Praxis** | `DEPS-002` | **Legacy Google infra** | **MaxText** + **Flax NNX** + **Grain** + **Orbax v1** + **Pathways**. |
-| **`jax2tf` -> TF Serving** | `API-007` | **Legacy serving detour** (TF 2.21 maintenance Mar 2026) | **Orbax Serialization (StableHLO + TensorStore) + Neptune Serving Engine (NSE)** (server) or **Qwix ODML + LiteRT** (edge). |
+| **`jax2tf` -> TF Serving** | `API-007` | **Legacy serving detour** (TF 2.21 maintenance Mar 2026) | **XLA Serving Engine (`XSE` / NSE) + Orbax Serialization** or **Direct PJRT C API** (server), and **Qwix ODML + LiteRT / LiteRT-LM** or **IREE** (edge). |
 | **GSPMD / `jax_use_shardy_partitioner`** | `API-006` | **Retired / No-op flag** | **Shardy** (default MLIR partitioner) with `jax.jit` + `NamedSharding` / `AxisType.Explicit`. |
 | **`jax.experimental.host_callback`** | `API-002` | **Removed** | `jax.debug.callback` (inspection/logging) or `jax.experimental.io_callback` (ordered I/O returning values). |
 | **`jax.experimental.pallas`** | `API-003` | **Promoted to top-level** (JAX 0.12.1) | **`jax.pallas`** (and `jax.pallas.tpu`, `jax.pallas.mosaic_gpu`, Fuser API). |
 | **`jax.experimental.shard_map`** | `API-004` | **Promoted to top-level** | **`jax.shard_map`**. |
+| **`jax.experimental.export` / raw `compiler_ir()`** | `API-011` | **Deprecated** / unversioned | Top-level **`jax.export`** (`Exported` + StableHLO VHLO bytecode; 6mo backward / 3wk forward `jaxlib`, 5yr/2yr StableHLO opset). |
 | **Legacy `jax.pmap`** | `API-005` | Unified onto `jit`+`shard_map` (0.9.2+; no implicit resharding) | `jax.jit` + `NamedSharding` (global array view) or `jax.shard_map` (explicit per-device collectives). |
 | **`jax.random.PRNGKey`** | `API-009` | **Legacy untyped key** | **`jax.random.key`** (typed key arrays). |
 | **Legacy XLA custom call (`register_custom_call_target`)** | `API-010` | **Replaced** | **`jax.ffi`** (`jax.ffi.ffi_call` / `register_ffi_target`) or **NVIDIA CuTe DSL** (`cutlass.jax.cutlass_call`). |
@@ -132,9 +133,10 @@ Because `transformers>=5.0` (Dec 2025) removed `FlaxAutoModel` and all `Flax*` c
    - Multi-head / GQA fused QKV projection splits and RoPE interleaved vs half-split conventions.
 2. **Zero-rewrite PyTorch execution on TPU/JAX**: Wrap the PyTorch HF model with **`torchax`** (`google/torchax`).
 
-### 2.6 Top-Level Pallas, Typed PRNGs, `jax.ffi`, and Serving
+### 2.6 Top-Level Pallas, `jax.export`, Typed PRNGs, `jax.ffi`, and Serving
 
 - **Pallas**: Replace `from jax.experimental import pallas as pl` with `from jax import pallas as pl` (or `jax.pallas`).
+- **Export**: Replace `jax.experimental.export` (or archiving `jit().lower().compiler_ir()`) with top-level `jax.export.export(...)` + `Exported.serialize()` / `mlir_module_serialized` (StableHLO VHLO bytecode).
 - **PRNG keys**: Replace `jax.random.PRNGKey(0)` with typed `jax.random.key(0)`.
 - **External C++/CUDA ops**: Replace legacy XLA `register_custom_call_target` with `jax.ffi.register_ffi_target` + `jax.ffi.ffi_call` (or `cutlass.jax.cutlass_call` via `nvidia-cutlass-dsl`).
-- **Serving**: Replace **JetStream** with **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`); replace `jax2tf -> TF Serving` with **Orbax Serialization (StableHLO + TensorStore) + Neptune Serving Engine (NSE)** for unary server inference, or **Qwix ODML + LiteRT** for edge.
+- **Serving & Edge**: Replace **JetStream** with **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`); replace `jax2tf -> TF Serving` with **XLA Serving Engine (`XSE`, `openxla/xla-serving`; formerly NSE) + Orbax Serialization** or **Direct PJRT C API** (C++/Rust/Go) on servers, and **Qwix ODML + LiteRT / LiteRT-LM** or **StableHLO -> IREE** (`.vmfb`) on edge.

@@ -22,7 +22,7 @@ Use this skill as the entry point for designing JAX AI architectures, selecting 
    - `jax-core-sharding`: `jax.jit`, Shardy, `NamedSharding`, `AxisType.Explicit`, `jax.shard_map`, `jax.new_ref` / `jax.ref`, callbacks, `HiJAX`, typed PRNGs.
    - `jax-training-stack`: Flax NNX, Equinox, Optax, Orbax v1, Grain, Pathways, MaxText, MaxDiffusion, Bonsai, Tunix, SciML stack.
    - `jax-kernels-perf`: XProf, NVIDIA JAX-Toolbox, Tokamax, Qwix, `jax.pallas` (Mosaic TPU/GPU, Triton, Fuser), CuTe DSL, `jax.ffi`.
-   - `jax-serving-interop`: `vLLM-JAX`, `SGLang-JAX`, Orbax + Neptune Serving Engine (NSE), Qwix ODML + LiteRT, Safetensors, `torchax`, Keras 3.
+   - `jax-serving-interop`: `jax.export` (StableHLO), `vLLM-JAX`, `SGLang-JAX`, XLA Serving Engine (`XSE` / NSE), direct PJRT C API (C++/Rust/Go), Qwix ODML + LiteRT/LiteRT-LM, IREE, Safetensors, `torchax`, Keras 3.
 5. **Verify fast-moving APIs and flags**: Run [scripts/fetch_jax_docs.py](scripts/fetch_jax_docs.py) (`python3 scripts/fetch_jax_docs.py --help`) and consult [references/doc-freshness-sources.md](references/doc-freshness-sources.md).
 
 ## 2. Three Structural Shifts (2025-2026) & Continuum of Abstraction
@@ -51,11 +51,11 @@ Stay at the highest abstraction that meets throughput targets, dropping down onl
 | **SciML / differentiable physics** | **Equinox**, **Diffrax**, **Optimistix**, **Lineax**, **jaxtyping**, **NumPyro** / **BlackJAX**, **MuJoCo MJX** / **Brax**, **NetKet**, **OTT-JAX** | `jax-training-stack`, `jax-core-sharding` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
 | **Custom kernels / quantization** | **Tokamax**, **Qwix** (`0.1.9` PTQ/QAT/LoRA/FP8/INT4), **`jax.pallas`** (Mosaic TPU/GPU, Triton, Fuser), **CuTe DSL**, **`jax.ffi`** | `jax-kernels-perf` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
 | **LLM production serving** | **vLLM-JAX** (`vllm-project/vllm-jax`, PagedAttention, Pallas Ragged Paged Attention) or **SGLang-JAX** | `jax-serving-interop` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
-| **Non-LLM / unary serving** | **Orbax Serialization** (StableHLO + TensorStore) + **Neptune Serving Engine (NSE)** (C++/PJRT binary) | `jax-serving-interop` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
-| **Edge / on-device deployment** | **Qwix ODML** + **LiteRT** | `jax-serving-interop`, `jax-kernels-perf` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
+| **JAX export, StableHLO & Python-free native inference** | **`jax.export`** (StableHLO bytecode), **XLA Serving Engine (`XSE` / NSE)** + Orbax/TensorStore, **Direct PJRT C API** (C++/Rust/Go AOT `.pjrt` or StableHLO), **IREE** (`.vmfb`) | `jax-serving-interop` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
+| **Edge / on-device deployment** | **Qwix ODML + `ai_edge_jax` -> LiteRT / LiteRT-LM**, or **`jax.export` (StableHLO) -> IREE** (Vulkan/Metal/RISC-V) | `jax-serving-interop`, `jax-kernels-perf` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
 | **PyTorch / HF interop** | Direct **Safetensors** (`Orbax v1 CheckpointLayout`), **torchax**, **EasyDeL**, **Bonsai**, **Keras 3** | `jax-serving-interop` | [references/stack-selection-matrix.md](references/stack-selection-matrix.md) |
 | **Profiling & bottleneck triage** | **XProf** (<1% TPU overhead: Trace, HLO Op/Graph, Memory, Roofline, Megascale), **NVIDIA JAX-Toolbox** (CUDA 12.9-13.x, PGLE, NVFP4) | `jax-kernels-perf` | [references/doc-freshness-sources.md](references/doc-freshness-sources.md) |
-| **Legacy code modernization** | Run `scripts/audit_jax_project.py`, then migrate to JAX 0.12+, Shardy, Flax NNX, Optax/Optimistix, Orbax v1, vLLM-JAX/NSE | `jax-advisor` first, then target spoke | [references/deprecation-migration-map.md](references/deprecation-migration-map.md) |
+| **Legacy code modernization** | Run `scripts/audit_jax_project.py`, then migrate to JAX 0.12+, Shardy, Flax NNX, Optax/Optimistix, Orbax v1, `jax.export`, vLLM-JAX/XSE | `jax-advisor` first, then target spoke | [references/deprecation-migration-map.md](references/deprecation-migration-map.md) |
 
 ## 4. Critical Packaging Guardrail
 
@@ -75,10 +75,10 @@ Flag these immediately during reviews and route legacy code through [references/
 - **JAXopt**: **EOL / unmaintained** -> use **Optax** (`0.2.9` L-BFGS/losses/projections) or **Optimistix**.
 - **Flax Linen (`flax.linen`) & Haiku (`dm-haiku`)**: **Maintenance mode** -> use **Flax NNX** (`nnx.bridge` for incremental Linen migration) or **Equinox**.
 - **Trax / Objax / Elegy** & **T5X / Pax / Praxis**: **Legacy / stalled** -> use **Flax NNX / Equinox / Keras 3** and **MaxText**.
-- **`jax2tf` -> TF Serving**: **Legacy detour** (TF 2.21 in maintenance) -> use **Orbax Serialization + NSE** (server) or **Qwix ODML + LiteRT** (edge).
+- **`jax2tf` -> TF Serving**: **Legacy detour** (TF 2.21 in maintenance) -> use **XLA Serving Engine (XSE / NSE) + Orbax Serialization** or **Direct PJRT C API** (server), and **Qwix ODML + LiteRT / LiteRT-LM** or **IREE** (edge).
 - **GSPMD & `jax_use_shardy_partitioner`**: **Retired / no-op** -> **Shardy** is the default partitioner.
 - **`jax.experimental.host_callback`**: **Removed** -> use `jax.debug.callback` or `jax.experimental.io_callback`.
-- **Legacy `jax.pmap`, `jax.experimental.pallas`, `jax.experimental.shard_map`**: `pmap` unified onto `jit`+`shard_map` (0.9.2+); `jax.pallas` and `jax.shard_map` are top-level -> use `jax.jit` + `NamedSharding` or `jax.shard_map`, and `jax.pallas`.
+- **Legacy `jax.pmap`, `jax.experimental.pallas`, `jax.experimental.shard_map`, `jax.experimental.export`**: `pmap` unified onto `jit`+`shard_map` (0.9.2+); `jax.pallas`, `jax.shard_map`, and `jax.export` are top-level (never archive raw `jit().lower().compiler_ir()`).
 - **`jax.random.PRNGKey` & legacy XLA custom calls**: Prefer typed `jax.random.key` and `jax.ffi` (or CuTe DSL on NVIDIA GPUs).
 
 ## 6. Objective JAX vs PyTorch Adoption Rubric

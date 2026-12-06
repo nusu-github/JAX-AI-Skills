@@ -74,27 +74,27 @@ flowchart LR
 | **`jax-core-sharding`** | [`skills/jax-core-sharding/SKILL.md`](skills/jax-core-sharding/SKILL.md) | **Core & Distributed**: Shardy auto-sharding, Explicit Sharding (`AxisType.Explicit`, `jax.typeof(x).sharding`), `jax.shard_map`, `jax.new_ref`/`jax.ref`, `hijax`, callbacks, typed PRNG keys, `Chex`/`jaxtyping`. |
 | **`jax-training-stack`** | [`skills/jax-training-stack/SKILL.md`](skills/jax-training-stack/SKILL.md) | **Models & Training**: Flax NNX (`nnx.bridge`), Equinox, Optax (Muon/Shampoo/L-BFGS), Orbax v1 (OCDBT, Safetensors), Grain, Pathways, MaxText, MaxDiffusion, Bonsai, Levanter, EasyDeL, Tunix, and SciML. |
 | **`jax-kernels-perf`** | [`skills/jax-kernels-perf/SKILL.md`](skills/jax-kernels-perf/SKILL.md) | **Kernels & Profiling**: Continuum of Abstraction, XProf (<1% TPU overhead), NVIDIA JAX-Toolbox, Tokamax, Qwix quantization, top-level `jax.pallas` (SparseCore/Mosaic GPU/Fuser), CuTe DSL, `jax.ffi`. |
-| **`jax-serving-interop`** | [`skills/jax-serving-interop/SKILL.md`](skills/jax-serving-interop/SKILL.md) | **Serving & Interop**: `vLLM-JAX`, `SGLang-JAX`, Orbax Serialization (StableHLO + TensorStore) + Neptune Serving Engine (NSE), Qwix ODML + LiteRT, Safetensors weight conversion, `torchax`, Keras 3. |
+| **`jax-serving-interop`** | [`skills/jax-serving-interop/SKILL.md`](skills/jax-serving-interop/SKILL.md) | **Export, Serving, Edge & Interop**: `jax.export` (StableHLO), `vLLM-JAX`, `SGLang-JAX`, **XLA Serving Engine (XSE / NSE)**, **Direct PJRT C API** (C++/Rust/Go), **Qwix ODML + LiteRT / LiteRT-LM**, **IREE**, Safetensors weight conversion, `torchax`, Keras 3. |
 
 ### Rules (`rules/`)
 
 | Rule | Trigger | Purpose |
 | :--- | :--- | :--- |
-| [`rules/jax-modern-standards.md`](rules/jax-modern-standards.md) | `glob` (`**/*.py, **/pyproject.toml, **/requirements*.txt`) | Enforces late-2026 JAX 0.12+ idioms and guards against `jax-ai-stack` pinning, `Flax*` in `transformers` v5, `JetStream`, `JAXopt`, `flax.linen`, `dm-haiku`, `pmap`, `host_callback`, `GSPMD`, `PRNGKey`, `jax2tf`, and legacy XLA custom calls. |
+| [`rules/jax-modern-standards.md`](rules/jax-modern-standards.md) | `glob` (`**/*.py, **/pyproject.toml, **/requirements*.txt`) | Enforces late-2026 JAX 0.12+ idioms and guards against `jax-ai-stack` pinning, `Flax*` in `transformers` v5, `JetStream`, `JAXopt`, `flax.linen`, `dm-haiku`, `pmap`, `host_callback`, `GSPMD`, `PRNGKey`, `jax.experimental.export`, `jax2tf`, and legacy XLA custom calls. |
 | [`rules/jax-advisor-routing.md`](rules/jax-advisor-routing.md) | `model_decision` | Automatically routes JAX architecture, library selection, migration, optimization, and deployment requests through `jax-advisor`, `audit_jax_project.py`, spoke skills, and live doc verification. |
 
 ### Agents (`agents/`)
 
 | Agent | Mode | Purpose |
 | :--- | :--- | :--- |
-| [`agents/jax-architecture-reviewer.md`](agents/jax-architecture-reviewer.md) | Read-only (`sandbox`) | Audits dependencies, sharding, training pipelines, custom kernels, and serving topologies, producing a structured `Severity \| File:Line \| Rule/Category \| Current Pattern \| 2026 Recommendation \| Rationale` report. |
+| [`agents/jax-architecture-reviewer.md`](agents/jax-architecture-reviewer.md) | Read-only (`sandbox`) | Audits dependencies, sharding, training pipelines, custom kernels, StableHLO export, and Python-free/edge serving topologies, producing a structured `Severity \| File:Line \| Rule/Category \| Current Pattern \| 2026 Recommendation \| Rationale` report. |
 
 ### CLI Scripts (`scripts/` & `skills/jax-advisor/scripts/`)
 
 | Script | Purpose |
 | :--- | :--- |
-| [`skills/jax-advisor/scripts/audit_jax_project.py`](skills/jax-advisor/scripts/audit_jax_project.py) | AST + dependency manifest scanner detecting `DEPS-001..003`, `API-001..010`, and modern 2026 JAX signals with human-readable or JSON output. |
-| [`skills/jax-advisor/scripts/fetch_jax_docs.py`](skills/jax-advisor/scripts/fetch_jax_docs.py) | Fetches curated AI-ready JAX 2026 docs (`/llms.txt`, `.md.txt`, upstream `AGENTS.md` / `CHANGELOG.md`, PyPI metadata) with offline `--list` and `--dry-run` modes. |
+| [`skills/jax-advisor/scripts/audit_jax_project.py`](skills/jax-advisor/scripts/audit_jax_project.py) | AST + dependency manifest scanner detecting `DEPS-001..003`, `API-001..011`, and modern 2026 JAX signals with human-readable or JSON output. |
+| [`skills/jax-advisor/scripts/fetch_jax_docs.py`](skills/jax-advisor/scripts/fetch_jax_docs.py) | Fetches curated AI-ready JAX 2026 docs (`/llms.txt`, `.md.txt`, StableHLO/XSE/LiteRT, upstream `AGENTS.md` / `CHANGELOG.md`, PyPI metadata) with offline `--list` and `--dry-run` modes. |
 | [`scripts/validate_plugin.py`](scripts/validate_plugin.py) | Zero-dependency validator checking `plugin.json` schema rules, SVG logo geometry, `SKILL.md` frontmatter/size/link budgets, rule glob types, and agent definitions. |
 
 ---
@@ -111,6 +111,7 @@ python3 skills/jax-advisor/scripts/audit_jax_project.py /path/to/repo --fail-on 
 # 3. Inspect curated live documentation sources (offline-safe catalog)
 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --list
 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source nvidia-jax-toolbox --dry-run
+python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source stablehlo-docs --dry-run
 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --changelog jax --max-chars 8000
 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --pypi orbax-checkpoint
 

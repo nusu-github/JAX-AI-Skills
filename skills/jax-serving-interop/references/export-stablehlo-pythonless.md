@@ -1,0 +1,146 @@
+# JAX Export, StableHLO, Python-Free & Edge Inference (2026)
+
+This guide covers ahead-of-time graph export from JAX into **OpenXLA StableHLO**, compatibility guarantees, Python-free server runtimes (**XLA Serving Engine / XSE** and **Direct PJRT C API** binaries), and on-device edge deployment (**Google LiteRT / LiteRT-LM** and **IREE**).
+
+---
+
+## 1. OpenXLA StableHLO Portability Layer
+
+- **Docs & Repo**: [openxla.org/stablehlo](https://openxla.org/stablehlo) | [openxla/stablehlo](https://github.com/openxla/stablehlo)
+- **Role**: Framework- and compiler-neutral MLIR opset (~100 fully specified operations with verifiers and shape/type inference) separating frontends (JAX, PyTorch, TensorFlow) from compilers and runtimes (XLA/PJRT, XSE, IREE, LiteRT/Google AI Edge).
+- **Serialization & Dialects**:
+  - **VHLO (`vhlo`) / MLIR Bytecode**: Versioned portable binary format used when archiving or shipping compiled artifacts across processes or toolchains.
+  - **CHLO (`chlo`)**: Client HLO convenience ops decomposed into core StableHLO before serialization.
+  - **Dynamism & Quantization**: Supports bounded/unbounded symbolic dimensions (`shape refinement` passes canonicalize dynamic graphs to static shapes at compile time), quantized integer ops, composite ops, and custom calls.
+  - **Downstream Lowering & Verification**: Reference interpreter (C++ and Python APIs) plus upstream passes converting StableHLO to MLIR `linalg` or `tosa`.
+- **StableHLO Compatibility Guarantees (Spec v1.0+)**:
+  - **5 years backward compatibility**: Older `libStablehlo` portable artifacts retain semantics when deserialized by newer `libStablehlo` builds up to 5 years newer.
+  - **2 years forward compatibility**: Newer artifacts run on older `libStablehlo` builds up to 2 years older (provided no newer opset features are used).
+
+---
+
+## 2. Exporting from JAX with `jax.export`
+
+Use top-level **`jax.export`** (replacing deprecated `jax.experimental.export`). Export separates **staging/lowering to StableHLO** from **compiling/executing** on target hardware.
+
+> **Never Bypass `jax.export` for Long-Term Storage**: Calling `jax.jit(f).lower(...).compiler_ir()` emits raw MLIR without StableHLO portable-artifact versioning or calling-convention metadata and carries **zero** cross-version compatibility guarantees.
+
+### 2.1 Static, Shape-Polymorphic & Multi-Platform Export
+
+```python
+import jax
+import jax.numpy as jnp
+from jax import export
+import numpy as np
+
+@jax.jit
+def model_forward(params, x):
+    return x @ params["w"] + params["b"]
+
+params_spec = {
+    "w": jax.ShapeDtypeStruct((64, 32), jnp.float16),
+    "b": jax.ShapeDtypeStruct((32,), jnp.float16),
+}
+
+# 1. Dynamic batch & spatial dimensions via shape polymorphism
+scope = export.SymbolicScope()
+(b, h) = export.symbolic_shape("b, h", constraints=["b >= 1", "h >= 8"], scope=scope)
+x_spec = jax.ShapeDtypeStruct((b, h, 64), jnp.float16)
+
+# 2. Multi-platform export (CPU, CUDA, ROCm, TPU) in one portable StableHLO artifact
+exported: export.Exported = export.export(
+    model_forward,
+    platforms=("cpu", "cuda", "tpu"),
+)(params_spec, x_spec)
+
+# Inspect StableHLO assembly or extract VHLO portable bytecode
+stablehlo_asm: str = exported.mlir_module()
+vhlo_bytecode: bytes = exported.mlir_module_serialized
+
+# 3. Serialize to FlatBuffers bytearray (optional reverse-mode AD via vjp_order)
+blob: bytearray = exported.serialize(vjp_order=0)
+
+# Later, in a separate process without model source code:
+restored = export.deserialize(blob)
+out = restored.call(real_params, np.zeros((4, 16, 64), dtype=np.float16))
+```
+
+### 2.2 Compatibility Rules: StableHLO vs. `jax.export`
+
+While the underlying **StableHLO opset** guarantees **5yr backward / 2yr forward** compatibility, a full `jax.export.Exported` artifact may also contain **custom calls** referencing C++ kernels inside `jaxlib` (linear algebra, sharding annotations, Pallas kernels). Therefore:
+
+| Layer | Backward Compat | Forward Compat | Key Flags & Escape Hatches |
+| :--- | :--- | :--- | :--- |
+| **Pure StableHLO Portable Bytecode** (`openxla/stablehlo`) | **5 years** | **2 years** | Use portable bytecode APIs; avoid unversioned custom calls for multi-year edge archives. |
+| **`jax.export` Serialized Artifact** (`jaxlib` custom calls + metadata) | **6 months** (newer consumer `jaxlib`) | **3 weeks** (older consumer `jaxlib`) | Calling convention **v10** propagates Shardy partitioner metadata (`--jax_export_calling_convention_version`). |
+
+- **Allowing custom calls / cross-platform compilation**:
+  - `export.DisabledSafetyCheck.custom_call("my_target")` opts a specific custom call target into serialization.
+  - `export.DisabledSafetyCheck.platform()` allows deserialization/compilation on a platform different from the export target.
+  - Emergency overrides: `JAX_EXPORT_IGNORE_FORWARD_COMPATIBILITY=1` (opt into new custom calls immediately) or `JAX_EXPORT_DESERIALIZE_EXPIRED_VERSIONS=1` (temporary window for expired artifacts).
+- **Device-polymorphic sharding**: `Exported` stores logical HLO shardings (`in_shardings_hlo`, `out_shardings_hlo`, `nr_devices`), enabling execution across different physical device sets of the **same device count**.
+
+---
+
+## 3. Python-Free Server & Native Binary Inference
+
+Removing the Python interpreter eliminates GIL contention, startup overhead, and runtime packaging bloat for production services and standalone binaries.
+
+### 3.1 XLA Serving Engine (`XSE`, `openxla/xla-serving`)
+
+Open-sourced by Google in **November 2026** (externalizing and evolving **Neptune Serving Engine / NSE**), **XLA Serving Engine (XSE)** is an all-purpose **C++ inference runtime and packaging toolkit** for the OpenXLA ecosystem:
+- **Pipeline**: Author/train in Python (JAX, Flax NNX, Keras 3, or `torchax`) -> package model graph (**StableHLO** via `xla-saved-model` / Orbax Serialization), weights (**TensorStore** / OCDBT), serving config, and optional pre/post-processors (`CompositeProcessor`) -> serve via prebuilt **C++ XSE container binaries** over **PJRT** on CPU, GPU, or Cloud TPU.
+- **Capabilities**: Dynamic request batching, model warmup, ahead-of-time (AOT) compilation, host pre/post-processing, multi-version model management, and single/multi-host TPU/GPU execution.
+- **Best-Fit Scope**: High-QPS recommenders/ranking models, vision/multimodal encoders, diffusion (`MaxDiffusion`), image super-resolution, and fixed short-step decoders. *(For long-context autoregressive LLMs with paged KV caches, use **vLLM-JAX** or **SGLang-JAX**.)*
+
+### 3.2 Direct PJRT C API Native Binaries (C++, Rust, Go)
+
+When embedding JAX models directly inside an existing **C++, Rust, or Go** binary with **zero Python and zero serving framework dependencies**, target OpenXLA's stable **`pjrt_c_api.h` C ABI** directly:
+
+1. **Load PJRT Plugin**: `dlopen("xla_cuda_plugin.so")` (or CPU / ROCm / `libtpu.so` plugin) and resolve `GetPjRtApi()`.
+2. **Initialize Client**: Call `PJRT_Client_Create` to bind target devices.
+3. **Load Program (Two Strategies)**:
+   - **Strategy A — AOT `executable.pjrt` (`PJRT_Executable_DeserializeAndLoad`)**: Export a pre-compiled `PJRT_Executable` binary alongside `metadata.json` (shapes, dtype, scale). Deserializes onto GPU/TPU in milliseconds with **zero runtime XLA compilation**, ideal for low-latency native CLIs/microservices pinned to a known target GPU/TPU SKU and plugin version.
+   - **Strategy B — Portable StableHLO (`PJRT_Client_Compile`)**: Feed `exported.mlir_module_serialized` (StableHLO bytecode) into `PJRT_Client_Compile` at startup (optionally caching the resulting `PJRT_Executable` locally). Portable across GPU architectures and driver/plugin updates while remaining 100% Python-free.
+4. **Execute Zero-Copy / RAII Loops**: Transfer inputs via `PJRT_Client_BufferFromHostBuffer`, run `PJRT_LoadedExecutable_Execute` (preferring static tile/batch shapes + buffer reuse), and read results with `PJRT_Buffer_ToHostBuffer`.
+- **Ecosystem Bindings**: Production C++/Rust PJRT runtimes (e.g., native super-resolution/vision engines) and **`gomlx/gopjrt`** for Go.
+
+---
+
+## 4. Edge & On-Device Deployment
+
+### 4.1 Google LiteRT & LiteRT-LM (`google-ai-edge`)
+
+**LiteRT** (the evolution of TensorFlow Lite) and **LiteRT-LM** (C++ orchestration for on-device LLMs managing KV caches, tokenization, and streaming) power Android, iOS, embedded Linux, MCUs, and Web (`LiteRT.js` WebGPU/WebGL) via XNNPACK CPU, GPU, Core ML, and vendor NPU delegates.
+
+- **Recommended JAX Integer Path**: Apply fusion-aware static-range QAT with **`qwix.OdmlQatProvider`** -> convert via **`qwix.OdmlConversionProvider`** -> export full-integer `.tflite` using **`ai_edge_jax.convert(..., _litert_converter_flags={"_experimental_strict_qdq": True})`**.
+- **Legacy Fallback (`jax2tf` -> SavedModel -> TFLite)**: Google AI Edge still documents `jax2tf.convert` -> `tf.saved_model.save` -> `TFLiteConverter` for legacy TF pipelines, but avoid introducing `jax2tf` in greenfield JAX projects where Qwix ODML + `ai_edge_jax` (or StableHLO-based tooling) suffices.
+
+### 4.2 IREE (`iree.dev`) for Vulkan, Metal & Embedded / RISC-V NPUs
+
+When deploying outside Google's XLA/LiteRT stack—such as **Vulkan**, **Apple Metal**, desktop/mobile **bare-metal CPUs**, or custom **RISC-V/embedded NPUs**—compile JAX's **StableHLO** output ahead-of-time with **IREE**:
+
+```bash
+# 1. Export StableHLO bytecode or .mlir from jax.export (static or refined shapes)
+# 2. AOT compile to an IREE FlatBuffer module (.vmfb)
+iree-compile model_stablehlo.mlir \
+  --iree-input-type=stablehlo \
+  --iree-hal-target-backends=vulkan \
+  -o model_vulkan.vmfb
+
+# 3. Execute in a tiny Python-free C/C++ app via iree-runtime (HAL + VM)
+iree-run-module --module=model_vulkan.vmfb --function=main --input="1x3x224x224xf32=0"
+```
+
+---
+
+## 5. Choosing the Right Python-Free or Edge Path
+
+| Target Environment | Recommended Path | Artifact Format | Key Tradeoff |
+| :--- | :--- | :--- | :--- |
+| **Server Non-LLM / High-QPS Microservice** | **XLA Serving Engine (`XSE` / NSE)** | `xla-saved-model` (StableHLO + TensorStore) | Full batching, warmup, multi-host TPU/GPU; zero Python GIL |
+| **Standalone C++ / Rust / Go Binary (Known GPU/TPU)** | **Direct PJRT C API (AOT)** | `executable.pjrt` + `metadata.json` | Fastest startup (ms), smallest runtime; tied to target HW/plugin |
+| **Standalone Native Binary (Multi-GPU Portability)** | **Direct PJRT C API (Compile + Cache)** | StableHLO bytecode (`jax.export`) | Hardware-portable across SKUs/drivers; first-run compile latency |
+| **Android / iOS / Vendor NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT / LiteRT-LM** | Quantized `.tflite` | Best mobile NPU/XNNPACK coverage; static-range int8 QAT recommended |
+| **Vulkan / Metal / Embedded / RISC-V** | **`jax.export` (StableHLO) -> `iree-compile`** | `.vmfb` + C `iree-runtime` | Tiny embedded C VM; works where XLA/PJRT plugins are unavailable |
+| **Autoregressive Long-Context LLMs** | **`vLLM-JAX` / `SGLang-JAX`** | Safetensors / Orbax + Pallas KV | PagedAttention / Radix KV sharing beats static-graph engines |

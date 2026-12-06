@@ -34,6 +34,10 @@ When verifying exact API promotions, flag removals, or recent releases, inspect 
 | **Tunix** | `google/tunix` | `README.md`, `docs/` (GRPO, GSPO, Agentic RL, Gemma 4) |
 | **Tokamax** | `openxla/tokamax` | `README.md`, `docs/` (Splash/Paged/Ring Attention, MLA, MoE Grouped MatMul) |
 | **Shardy** | `openxla/shardy` | `https://openxla.org/shardy`, `docs/` |
+| **StableHLO** | `openxla/stablehlo` | `https://openxla.org/stablehlo`, `docs/` (5yr/2yr compatibility, CHLO/VHLO bytecode, `jax.export` tutorials) |
+| **XLA Serving Engine (XSE)** | `openxla/xla-serving` | `README.md`, `docs/` (`xla-saved-model`, C++ PJRT server containers, dynamic batching, AOT) |
+| **LiteRT / LiteRT-LM** | `google-ai-edge/LiteRT`, `google-ai-edge/LiteRT-LM` | `README.md`, `docs/` (on-device delegates, XNNPACK, mobile NPU, on-device LLMs) |
+| **IREE** | `iree-org/iree` (`https://iree.dev`) | `docs/` (StableHLO -> `iree-compile` `.vmfb` -> C `iree-runtime` for Vulkan/Metal/RISC-V) |
 | **vLLM-JAX** | `vllm-project/vllm-jax` | `README.md`, `docs/` (reorganized Oct 2026 from `tpu-inference`) |
 | **SGLang-JAX** | `sgl-project/sglang-jax` | `README.md`, `docs/` |
 | **Bonsai** | `jax-ml/bonsai` | `README.md` (NNX Gemma 3, Qwen 3, Mamba-2, DINOv3) |
@@ -59,12 +63,13 @@ python3 scripts/fetch_jax_docs.py --list --json
 
 # 3. Preview target URL without making a network request
 python3 scripts/fetch_jax_docs.py --source nvidia-jax-toolbox --dry-run
+python3 scripts/fetch_jax_docs.py --source stablehlo-docs --dry-run
 python3 scripts/fetch_jax_docs.py --changelog jax --dry-run
 python3 scripts/fetch_jax_docs.py --pypi orbax-checkpoint --dry-run
 
 # 4. Fetch live content (truncated to manage context budget)
 python3 scripts/fetch_jax_docs.py --source cloud-tpu-jax-ai-stack --max-chars 8000
-python3 scripts/fetch_jax_docs.py --source maxtext-agents --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source xla-serving-readme --max-chars 8000
 python3 scripts/fetch_jax_docs.py --changelog jax --max-chars 6000
 python3 scripts/fetch_jax_docs.py --pypi qwix
 ```
@@ -75,6 +80,10 @@ python3 scripts/fetch_jax_docs.py --pypi qwix
   - `cloud-tpu-jax-ai-stack` (`https://docs.cloud.google.com/tpu/docs/jax-ai-stack.md.txt`)
   - `cloud-tpu-overview` (`https://docs.cloud.google.com/tpu/docs/intro-to-tpu.md.txt`)
   - `shardy-docs` (`https://openxla.org/shardy`)
+  - `stablehlo-docs` (`https://openxla.org/stablehlo`)
+  - `stablehlo-readme` (`https://raw.githubusercontent.com/openxla/stablehlo/main/README.md`)
+  - `xla-serving-readme` (`https://raw.githubusercontent.com/openxla/xla-serving/main/README.md`)
+  - `litert-readme` (`https://raw.githubusercontent.com/google-ai-edge/LiteRT/main/README.md`)
   - `maxtext-agents` (`https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/main/AGENTS.md`)
   - `jax-tpu-embedding-agents` (`https://raw.githubusercontent.com/jax-ml/jax-tpu-embedding/main/AGENTS.md`)
   - `tokamax-readme` (`https://raw.githubusercontent.com/openxla/tokamax/main/README.md`)
@@ -87,6 +96,7 @@ python3 scripts/fetch_jax_docs.py --pypi qwix
 
 Before finalizing an architecture or writing migration code:
 1. Check latest PyPI releases (`--pypi jax`, `--pypi flax`, `--pypi orbax-checkpoint`, `--pypi qwix`, `--pypi google-tunix`) and never emit the frozen `jax-ai-stack` metapackage.
-2. Confirm API promotions or removals in `--changelog jax` (for example, `jax.pallas`, `jax.shard_map`, `jax.new_ref`, `jax.ffi`, and Shardy behavior).
+2. Confirm API promotions or removals in `--changelog jax` (for example, `jax.pallas`, `jax.shard_map`, `jax.export`, `jax.new_ref`, `jax.ffi`, and Shardy behavior).
 3. Verify TPU SKU flags and Hopper/Blackwell CUDA flags against `cloud-tpu-jax-ai-stack`, `cloud-tpu-overview`, and `nvidia-jax-toolbox`.
-4. Read `maxtext-agents` before modifying or configuring MaxText training jobs.
+4. Verify StableHLO compatibility and Python-free XSE / PJRT runtime changes against `stablehlo-docs`, `xla-serving-readme`, and `litert-readme`.
+5. Read `maxtext-agents` before modifying or configuring MaxText training jobs.

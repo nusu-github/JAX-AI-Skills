@@ -81,6 +81,30 @@ DOCS_SOURCES: dict[str, DocSource] = {
         category="compiler-docs",
         description="OpenXLA Shardy MLIR tensor partitioning documentation.",
     ),
+    "stablehlo-docs": DocSource(
+        key="stablehlo-docs",
+        url="https://openxla.org/stablehlo",
+        category="compiler-docs",
+        description="OpenXLA StableHLO specification, compatibility guarantees, and export guides.",
+    ),
+    "stablehlo-readme": DocSource(
+        key="stablehlo-readme",
+        url="https://raw.githubusercontent.com/openxla/stablehlo/main/README.md",
+        category="compiler-docs",
+        description="openxla/stablehlo repository README and build/compatibility overview.",
+    ),
+    "xla-serving-readme": DocSource(
+        key="xla-serving-readme",
+        url="https://raw.githubusercontent.com/openxla/xla-serving/main/README.md",
+        category="serving",
+        description="OpenXLA XLA Serving Engine (XSE / NSE) Python-free C++ serving README.",
+    ),
+    "litert-readme": DocSource(
+        key="litert-readme",
+        url="https://raw.githubusercontent.com/google-ai-edge/LiteRT/main/README.md",
+        category="edge",
+        description="Google AI Edge LiteRT on-device inference runtime README.",
+    ),
     "maxtext-agents": DocSource(
         key="maxtext-agents",
         url="https://raw.githubusercontent.com/AI-Hypercomputer/maxtext/main/AGENTS.md",

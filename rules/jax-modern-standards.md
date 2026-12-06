@@ -16,7 +16,7 @@ Apply these non-negotiable standards whenever generating, editing, or reviewing 
 ## 2. Core JAX (`0.12.1+`) & Sharding
 - **Use Shardy (default MLIR partitioner)**: Write global-array code with `jax.jit` + `NamedSharding`/`PartitionSpec`, Explicit Sharding (`AxisType.Explicit`, `jax.typeof(x).sharding`), or top-level `jax.shard_map`. Never reference legacy `GSPMD` or `jax_use_shardy_partitioner` (retired/no-op).
 - **Avoid `jax.pmap` in new code**: Since JAX 0.9.2, `pmap` lowers onto `jit` + `shard_map` without implicit input resharding. Use `jax.jit` + `NamedSharding` or `jax.shard_map`.
-- **Use top-level APIs**: Import `jax.pallas` and `jax.shard_map` directly; never import `jax.experimental.pallas` or `jax.experimental.shard_map`.
+- **Use top-level APIs**: Import `jax.pallas`, `jax.shard_map`, and `jax.export` directly; never import `jax.experimental.pallas`, `jax.experimental.shard_map`, or `jax.experimental.export`, and never archive raw `jit().lower().compiler_ir()` for cross-version deployment.
 - **Use modern callbacks**: Replace removed `jax.experimental.host_callback` with `jax.debug.callback` or `jax.experimental.io_callback`.
 - **Use typed PRNG keys**: Prefer `jax.random.key` over legacy untyped `jax.random.PRNGKey`.
 - **Mutable buffers**: Prefer `jax.new_ref` / `jax.ref` when scoped in-place state (metrics, KV caches) simplifies `jit`/`grad` code cleanly.
@@ -27,4 +27,4 @@ Apply these non-negotiable standards whenever generating, editing, or reviewing 
 
 ## 4. Kernels, FFI & Serving
 - **Respect the Continuum of Abstraction**: Profile first with XProf before optimizing; prefer OpenXLA **Tokamax** kernels and **Qwix** quantization rules before dropping down to `jax.pallas`, NVIDIA CuTe DSL (`cutlass.jax.cutlass_call`), or `jax.ffi`. Never use legacy XLA custom call registration (`register_custom_call_target`).
-- **Modern serving targets**: Never build new `jax2tf -> TF Serving` or `JetStream` pipelines. Use `vLLM-JAX` or `SGLang-JAX` for LLMs, **Orbax Serialization (StableHLO + TensorStore) + Neptune Serving Engine (NSE)** for unary C++ serving, and **Qwix ODML + LiteRT** for edge deployment.
+- **Modern serving & edge targets**: Never build new `jax2tf -> TF Serving` or `JetStream` pipelines. Use `vLLM-JAX` or `SGLang-JAX` for LLMs; **XLA Serving Engine (`XSE`, `openxla/xla-serving`; formerly NSE) + Orbax Serialization** or **Direct PJRT C API** (C++/Rust/Go AOT `.pjrt` or StableHLO) for Python-free unary serving; and **Qwix ODML + LiteRT / LiteRT-LM** or **`jax.export` (StableHLO) -> IREE** (`.vmfb`) for edge deployment.
