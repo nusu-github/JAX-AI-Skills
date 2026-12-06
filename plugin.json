@@ -1,0 +1,38 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "jax-ai-skills",
+  "displayName": "JAX AI Skills",
+  "version": "1.0.0",
+  "description": "Late-2026 JAX AI Stack advisor for JAX 0.12+, Shardy, Flax NNX, Optax, Orbax v1, Grain, Pallas, Tokamax, Qwix, MaxText, Tunix, and vLLM-JAX.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit this JAX codebase for deprecated APIs (pmap, Linen, Haiku, JAXopt, JetStream, Transformers Flax) and recommend a late-2026 JAX 0.12+ migration plan.",
+    "Design a distributed TPU/GPU training and serving architecture using Shardy, Flax NNX, Optax, Orbax v1, Grain, and vLLM-JAX or Orbax NSE.",
+    "Profile a JAX workload with XProf and choose between XLA/Shardy, Tokamax, Qwix quantization, Pallas kernels, CuTe DSL, or jax.ffi."
+  ],
+  "author": {
+    "name": "nusu-github",
+    "url": "https://github.com/nusu-github"
+  },
+  "homepage": "https://github.com/nusu-github/JAX-AI-Skills",
+  "repository": "https://github.com/nusu-github/JAX-AI-Skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "jax",
+    "flax-nnx",
+    "openxla",
+    "shardy",
+    "pallas",
+    "tpu",
+    "optax",
+    "orbax",
+    "grain",
+    "equinox",
+    "maxtext",
+    "tunix",
+    "qwix",
+    "tokamax",
+    "vllm-jax",
+    "machine-learning"
+  ]
+}

@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none" role="img" aria-labelledby="jax-ai-skills-title jax-ai-skills-desc">
+  <title id="jax-ai-skills-title">JAX AI Skills Logo</title>
+  <desc id="jax-ai-skills-desc">Geometric emblem combining an interlocking X-lattice for JAX composable transformations with a Shardy tensor mesh and TPU/GPU acceleration core.</desc>
+  <defs>
+    <linearGradient id="meshStroke" x1="36" y1="36" x2="220" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D9488"/>
+      <stop offset="50%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="armTealBlue" x1="56" y1="56" x2="200" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="55%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="armBlueViolet" x1="56" y1="200" x2="200" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="coreDiamond" x1="100" y1="100" x2="156" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="50%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Shardy Tensor Mesh Octagon -->
+  <polygon
+    points="128,36 196,60 220,128 196,196 128,220 60,196 36,128 60,60"
+    stroke="url(#meshStroke)"
+    stroke-width="3.5"
+    stroke-linejoin="round"
+    stroke-opacity="0.72"
+  />
+
+  <!-- Inner Partitioned Tensor Mesh Square -->
+  <rect
+    x="60"
+    y="60"
+    width="136"
+    height="136"
+    rx="8"
+    stroke="url(#meshStroke)"
+    stroke-width="2.5"
+    stroke-opacity="0.38"
+  />
+
+  <!-- Shardy 2D Mesh Axes -->
+  <line x1="128" y1="36" x2="128" y2="220" stroke="#38BDF8" stroke-width="2.5" stroke-dasharray="6 6" stroke-opacity="0.55"/>
+  <line x1="36" y1="128" x2="220" y2="128" stroke="#6366F1" stroke-width="2.5" stroke-dasharray="6 6" stroke-opacity="0.55"/>
+
+  <!-- Interlocking JAX Composable X-Lattice -->
+  <!-- Continuous Teal-to-Blue Diagonal -->
+  <line
+    x1="60"
+    y1="60"
+    x2="196"
+    y2="196"
+    stroke="url(#armTealBlue)"
+    stroke-width="24"
+    stroke-linecap="round"
+  />
+  <line
+    x1="66"
+    y1="66"
+    x2="190"
+    y2="190"
+    stroke="#E0F2FE"
+    stroke-width="4"
+    stroke-linecap="round"
+    stroke-opacity="0.45"
+  />
+
+  <!-- Woven Blue-to-Violet Diagonal (Split Segments for True Transparent Over-Under Cross) -->
+  <line
+    x1="60"
+    y1="196"
+    x2="103"
+    y2="153"
+    stroke="url(#armBlueViolet)"
+    stroke-width="24"
+    stroke-linecap="round"
+  />
+  <line
+    x1="153"
+    y1="103"
+    x2="196"
+    y2="60"
+    stroke="url(#armBlueViolet)"
+    stroke-width="24"
+    stroke-linecap="round"
+  />
+  <line
+    x1="66"
+    y1="190"
+    x2="100"
+    y2="156"
+    stroke="#EDE9FE"
+    stroke-width="4"
+    stroke-linecap="round"
+    stroke-opacity="0.42"
+  />
+  <line
+    x1="156"
+    y1="100"
+    x2="190"
+    y2="66"
+    stroke="#EDE9FE"
+    stroke-width="4"
+    stroke-linecap="round"
+    stroke-opacity="0.42"
+  />
+
+  <!-- Central Shardy Compute Core -->
+  <polygon
+    points="128,98 158,128 128,158 98,128"
+    fill="url(#coreDiamond)"
+    stroke="#38BDF8"
+    stroke-width="3.5"
+    stroke-linejoin="round"
+  />
+  <polygon
+    points="128,113 143,128 128,143 113,128"
+    fill="#F8FAFC"
+    stroke="#14B8A6"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+
+  <!-- Primary Corner Lattice Nodes -->
+  <circle cx="60" cy="60" r="11" fill="#0D9488" stroke="#5EEAD4" stroke-width="2.5"/>
+  <circle cx="60" cy="60" r="4" fill="#F8FAFC"/>
+
+  <circle cx="196" cy="60" r="11" fill="#7C3AED" stroke="#C4B5FD" stroke-width="2.5"/>
+  <circle cx="196" cy="60" r="4" fill="#F8FAFC"/>
+
+  <circle cx="196" cy="196" r="11" fill="#2563EB" stroke="#93C5FD" stroke-width="2.5"/>
+  <circle cx="196" cy="196" r="4" fill="#F8FAFC"/>
+
+  <circle cx="60" cy="196" r="11" fill="#2563EB" stroke="#93C5FD" stroke-width="2.5"/>
+  <circle cx="60" cy="196" r="4" fill="#F8FAFC"/>
+
+  <!-- Cardinal Shardy Mesh Nodes -->
+  <circle cx="128" cy="36" r="7" fill="#0EA5E9" stroke="#1D4ED8" stroke-width="2"/>
+  <circle cx="220" cy="128" r="7" fill="#6366F1" stroke="#312E81" stroke-width="2"/>
+  <circle cx="128" cy="220" r="7" fill="#14B8A6" stroke="#0F766E" stroke-width="2"/>
+  <circle cx="36" cy="128" r="7" fill="#8B5CF6" stroke="#4C1D95" stroke-width="2"/>
+</svg>

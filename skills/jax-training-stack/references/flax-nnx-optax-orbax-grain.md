@@ -1,0 +1,183 @@
+# Flax NNX, Equinox, Optax, Orbax v1 & Grain Reference
+
+Deep implementation guide for the 2026 core JAX training stack (JAX `0.12.1+`).
+
+---
+
+## 1. Packaging: Explicit Pinning Over `jax-ai-stack`
+
+The `jax-ai-stack` metapackage on PyPI is frozen at **`2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`). Always declare explicit version floors instead:
+
+```toml
+# pyproject.toml (CUDA 12.9-13.x GPU or Cloud TPU extras)
+[project]
+dependencies = [
+  "jax[cuda13]>=0.12.1",       # or jax[tpu]>=0.12.1
+  "flax>=0.12.12",
+  "optax>=0.2.9",
+  "orbax-checkpoint>=0.11.40",
+  "grain>=0.2.18",
+]
+```
+
+---
+
+## 2. Flax NNX (`0.12.12+`) Patterns & Model Surgery
+
+Flax NNX (`flax.nnx`) models neural networks as Python reference **PyGraphs** rather than pure stateless dictionaries. Key rules for `0.12.12+`:
+- **Submodule containers**: Wrap lists and dicts of modules in `nnx.List([...])` and `nnx.Dict({...})` (plain Python lists/dicts raise errors in `0.12+`).
+- **Explicit Optimizer API**: Pass `wrt=nnx.Param` (or another filter) to `nnx.Optimizer(model, tx, wrt=...)`, and pass both `model` and `grads` to `optimizer.update(model, grads)`.
+- **Sharding & Visualization**: Attach partition metadata with `nnx.with_partitioning` on initializers/variables (replaces Linen `nn.with_partitioning`) and inspect graphs/arrays visually via **Treescope** (`treescope.show(model)`).
+
+### Functional Boundary, `eval_shape` & LoRA Surgery
+
+Use `nnx.split` / `nnx.merge` / `nnx.update` at functional JAX boundaries, and `nnx.eval_shape` to construct abstract models without HBM allocation before loading checkpoints or applying LoRA surgery:
+
+```python
+import flax.nnx as nnx
+import jax
+
+# 1. Abstract model creation (zero memory allocation)
+abstract_model = nnx.eval_shape(lambda: MyTransformer(rngs=nnx.Rngs(0)))
+graphdef, abstract_state = nnx.split(abstract_model)
+
+# 2. Pythonic LoRA surgery on existing nnx.Linear layers
+def inject_lora(module: nnx.Module, rank: int, rngs: nnx.Rngs):
+  for path, child in list(nnx.iter_graph(module)):
+    if isinstance(child, nnx.Linear) and path:
+      parent = module
+      for key in path[:-1]:
+        parent = parent[key] if isinstance(parent, (nnx.List, nnx.Dict, list, dict)) else getattr(parent, key)
+      lora_layer = nnx.LoRA(
+          in_features=child.in_features,
+          lora_rank=rank,
+          out_features=child.out_features,
+          base_module=child,
+          rngs=rngs,
+      )
+      attr = path[-1]
+      if isinstance(parent, (nnx.List, nnx.Dict, list, dict)):
+        parent[attr] = lora_layer
+      else:
+        setattr(parent, attr, lora_layer)
+
+# 3. Selective gradient & optimizer filter for LoRA-only fine-tuning:
+lora_filter = nnx.LoRAParam
+tx_lora = optax.adamw(1e-4)
+lora_opt = nnx.Optimizer(model, tx_lora, wrt=lora_filter)
+
+@nnx.jit
+def lora_step(model, lora_opt, batch):
+  def loss_fn(m):
+    return compute_loss(m, batch)
+
+  diff_state = nnx.DiffState(0, lora_filter)
+  loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model)
+  lora_opt.update(model, grads)
+  return loss
+```
+
+### Incremental Linen -> NNX Migration (`nnx.bridge`)
+
+Never start new code in `flax.linen` or `dm-haiku` (both in maintenance mode). Migrate legacy Linen modules gradually via `nnx.bridge`:
+
+```python
+# Wrap a legacy Linen module inside a modern NNX model:
+legacy_linen = LegacyEncoder(features=256)
+nnx_wrapped = nnx.bridge.ToNNX(legacy_linen, rngs=nnx.Rngs(0)).lazy_init(sample_x)
+
+# Or wrap a new NNX submodule inside a legacy Linen parent with nnx.bridge.ToLinen(...)
+```
+
+---
+
+## 3. Equinox: Functional PyTree & SciML Standard
+
+**Equinox** treats models as callable PyTrees where array leaves are dynamic and non-array leaves (hyperparameters, activation functions) are static. Use `eqx.filter_jit`, `eqx.filter_value_and_grad`, and `eqx.filter_shard` to compose cleanly with JAX Explicit Sharding:
+
+```python
+import equinox as eqx
+import jax
+import optax
+
+class MLP(eqx.Module):
+  layers: list
+
+  def __init__(self, key):
+    k1, k2 = jax.random.split(key)
+    self.layers = [eqx.nn.Linear(64, 64, key=k1), eqx.nn.Linear(64, 10, key=k2)]
+
+  def __call__(self, x):
+    proj_in, proj_out = self.layers
+    return proj_out(jax.nn.gelu(proj_in(x)))
+
+@eqx.filter_jit
+def step(model, opt_state, tx, x, y):
+  def loss_fn(m):
+    preds = jax.vmap(m)(x)
+    return optax.softmax_cross_entropy_with_integer_labels(preds, y).mean()
+
+  loss, grads = eqx.filter_value_and_grad(loss_fn)(model)
+  updates, opt_state = tx.update(grads, opt_state, eqx.filter(model, eqx.is_array))
+  model = eqx.apply_updates(model, updates)
+  return model, opt_state, loss
+```
+
+---
+
+## 4. Optax (`0.2.9`): Chains, Muon, Shampoo & L-BFGS
+
+Optax (`0.2.9`) absorbed L-BFGS, projections, and optimization primitives from retired **JAXopt**.
+
+- **Composable chains (`optax.chain`)**: Combine `optax.clip_by_global_norm(1.0)`, schedules (`optax.warmup_cosine_decay_schedule`), and optimizers; wrap with `optax.MultiSteps(tx, every_k_schedule=4)` for gradient accumulation.
+- **Muon (`optax.contrib.muon`)**: Applies Newton-Schulz orthogonalized momentum to 2D matrix parameters and automatically falls back to AdamW for embeddings/1D norms/biases (override with `muon_weight_mask` or `MuonDimensionNumbers` for >2D tensors). Widely used in MaxText LLM pretraining alongside **Shampoo**.
+- **L-BFGS (`optax.lbfgs`)**: Second-order quasi-Newton optimization with built-in zoom linesearch (`optax.value_and_grad_from_state`) for SciML, PINNs, and low-batch fine-tuning.
+
+---
+
+## 5. Orbax v1 (`orbax-checkpoint 0.11.40+`, `arXiv:2605.23066`)
+
+Use the concise **`orbax.checkpoint.v1`** API backed by **TensorStore + OCDBT** (up to **3.5x faster save** and **2x faster load** than PyTorch DCP):
+
+- **Singular checkpoints**: `ocp.save_pytree(path, state)` / `ocp.load_pytree(path, abstract_state)` (plus `save_pytree_async` / `load_pytree_async`, and `save_checkpointables` / `load_checkpointables`).
+- **Sequence-of-steps**: `ocp.training.Checkpointer(directory)` provides async background saves, retention/GC, and multi-tier / emergency checkpointing.
+- **Topology-agnostic resharding & casting**: Pass an `abstract_state` PyTree of `jax.ShapeDtypeStruct(..., sharding=NamedSharding(...))` to `load(...)` so Orbax validates shapes/dtypes and loads directly into a new mesh topology without inter-device movement.
+- **OCDBT sizing heuristic**: OCDBT coalesces array shards into ~2 GiB chunks for large multi-host models (Llama 70B/405B+); for tiny single-host models, non-OCDBT avoids B+ tree merge overhead.
+- **Direct Safetensors loading**: Use `CheckpointLayout.SAFETENSORS` via `ocp.Context`:
+
+```python
+from orbax.checkpoint import v1 as ocp
+
+with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
+  weights = ocp.load_pytree("/models/gemma/model.safetensors", abstract_state)
+```
+
+---
+
+## 6. Grain (`0.2.18+`): Deterministic Pipelines & Exact Replay
+
+**Grain** provides pure-CPU, TF-free deterministic data loading (`MapDataset` for random-access sources like ArrayRecord, Bagz, Parquet, GCS; `IterDataset` for sequential streaming/batching) with Prometheus telemetry:
+
+- Always perform `.seed()`, `.shuffle()`, `.map()`, and `.mix()` on `MapDataset` **before** calling `.to_iter_dataset()` and `.batch()` (global out-of-core shuffle happens at the index level with negligible RAM).
+- Use `grain.experimental.ElasticIterator` when resuming a run onto a different shard count or global batch size.
+- **Atomic checkpointing with Orbax**: Grain `DatasetIterator` implements `ocp.StatefulCheckpointable` (or `grain.checkpoint.CheckpointSave`/`CheckpointRestore` for Orbax v0 `Composite`), checkpointing index offsets alongside model/optimizer state so preemption or loss-spike rewind resumes at the exact record.
+
+```python
+import grain
+from orbax.checkpoint import v1 as ocp
+
+ds = (
+    grain.MapDataset.source(array_record_source)
+    .seed(42)
+    .shuffle()
+    .map(tokenize_fn)
+    .to_iter_dataset(read_options=grain.ReadOptions(num_threads=16, prefetch_buffer_size=500))
+    .batch(global_batch_size, drop_remainder=True)
+)
+ds_iter = iter(ds)
+
+ckptr = ocp.training.Checkpointer("/gs/bucket/run_01")
+# Save model/opt state and Grain DatasetIterator together atomically:
+ckptr.save_checkpointables_async(step, {"state": state, "data": ds_iter})
+# On restart: restore via ckptr.load_checkpointables(step=None, abstract_checkpointables={"state": abstract_state, "data": ds_iter})
+```

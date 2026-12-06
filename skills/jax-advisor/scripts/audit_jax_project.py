@@ -1,0 +1,1060 @@
+#!/usr/bin/env python3
+"""Static auditor for modern late-2026 JAX AI Stack compliance.
+
+Scans a Python/JAX repository or single file for deprecated packages, retired
+or promoted JAX/Flax/Transformers APIs, legacy flags, and modern 2026 signals.
+Uses Python 3.10+ standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import configparser
+import fnmatch
+import json
+import os
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Iterable
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
+
+IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        "build",
+        "dist",
+        ".mypy_cache",
+        ".ruff_cache",
+        "site-packages",
+    }
+)
+
+CONFIG_EXTENSIONS = frozenset(
+    {".yaml", ".yml", ".toml", ".json", ".cfg", ".ini", ".env", ".sh"}
+)
+
+SEVERITY_ORDER = {"error": 3, "warning": 2, "info": 1}
+
+RULE_RECOMMENDATIONS = {
+    "DEPS-001": (
+        "Do not rely on the frozen jax-ai-stack metapackage (pinned at 2025.10.28 / "
+        "jax==0.8.0). Pin individual packages explicitly (e.g., jax>=0.12.1, "
+        "flax>=0.12.12, optax>=0.2.9, orbax-checkpoint>=0.11.40, grain>=0.2.18)."
+    ),
+    "DEPS-002": (
+        "Package is deprecated/EOL in 2026. Replace jaxopt -> optax or optimistix; "
+        "jetstream -> vllm-jax or sglang-jax; trax/objax/elegy -> flax.nnx, equinox, "
+        "or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx."
+    ),
+    "DEPS-003": (
+        "dm-haiku / haiku is in maintenance mode. Use Flax NNX (flax.nnx) or "
+        "Equinox for new models."
+    ),
+    "API-001": (
+        "Hugging Face transformers v5 (Dec 2025) removed all Flax* classes. "
+        "Load Safetensors directly with Orbax v1 CheckpointLayout, or use MaxText, "
+        "Bonsai, EasyDeL, torchax, or Keras 3."
+    ),
+    "API-002": (
+        "jax.experimental.host_callback has been removed. Migrate to "
+        "jax.debug.callback or jax.experimental.io_callback."
+    ),
+    "API-003": (
+        "jax.experimental.pallas was promoted to top-level jax.pallas in JAX 0.12.1. "
+        "Update imports and calls to jax.pallas."
+    ),
+    "API-004": (
+        "jax.experimental.shard_map was promoted to top-level jax.shard_map. "
+        "Update imports and calls to jax.shard_map."
+    ),
+    "API-005": (
+        "Since JAX 0.9.2, jax.pmap is unified onto jax.jit + jax.shard_map without "
+        "implicit input resharding. Prefer jax.jit with NamedSharding or top-level "
+        "jax.shard_map."
+    ),
+    "API-006": (
+        "GSPMD is retired and jax_use_shardy_partitioner is a retired/no-op flag. "
+        "Remove legacy partitioner flags; Shardy is the standard MLIR partitioner."
+    ),
+    "API-007": (
+        "jax2tf -> TF Serving is a legacy serving path (TensorFlow 2.21 entered "
+        "maintenance mode in March 2026). Prefer Orbax Serialization + Neptune "
+        "Serving Engine (NSE) for servers, or Qwix ODML + LiteRT for edge."
+    ),
+    "API-008": (
+        "flax.linen is in maintenance mode. Prefer Flax NNX (flax.nnx) for new code "
+        "and migrate existing Linen modules incrementally via nnx.bridge."
+    ),
+    "API-009": (
+        "jax.random.PRNGKey creates legacy untyped keys. Prefer typed keys via "
+        "jax.random.key()."
+    ),
+    "API-010": (
+        "Legacy XLA custom call registration (register_custom_call_target) is "
+        "superseded by jax.ffi (jax.ffi.register_ffi_target / jax.ffi.ffi_call)."
+    ),
+}
+
+EOL_PACKAGES = frozenset(
+    {"jaxopt", "jetstream", "trax", "objax", "elegy", "t5x", "paxml", "praxis"}
+)
+HAIKU_PACKAGES = frozenset({"dm-haiku", "haiku"})
+
+MODERN_DEPENDENCY_PACKAGES = {
+    "flax": None,
+    "equinox": "equinox",
+    "optax": "optax",
+    "orbax-checkpoint": "orbax",
+    "orbax": "orbax",
+    "grain": "grain",
+    "qwix": "qwix",
+    "tokamax": "tokamax",
+    "vllm-jax": "vllm_jax",
+    "google-tunix": "tunix",
+    "diffrax": "diffrax",
+    "optimistix": "optimistix",
+    "lineax": "lineax",
+    "jaxtyping": "jaxtyping",
+}
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule_id: str
+    severity: str
+    file: str
+    line: int
+    match: str
+    recommendation: str
+
+
+def normalize_pkg_name(name: str) -> str:
+    """Normalize a Python distribution name according to PEP 503."""
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def extract_pkg_name(spec: str) -> str | None:
+    """Extract normalized distribution name from a PEP 508 requirement string."""
+    cleaned = spec.strip()
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    if cleaned.startswith(("-", "--")):
+        egg_match = re.search(r"#egg=([A-Za-z0-9._-]+)", cleaned)
+        if egg_match:
+            return normalize_pkg_name(egg_match.group(1))
+        return None
+    cleaned = re.split(r"\s+#", cleaned, maxsplit=1)[0].strip()
+    if " @ " in cleaned:
+        cleaned = cleaned.split(" @ ", 1)[0].strip()
+    if "#egg=" in cleaned:
+        egg_match = re.search(r"#egg=([A-Za-z0-9._-]+)", cleaned)
+        if egg_match:
+            return normalize_pkg_name(egg_match.group(1))
+    match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", cleaned)
+    if not match:
+        return None
+    return normalize_pkg_name(match.group(1))
+
+
+def find_line_for_package(lines: list[str], pkg_variants: Iterable[str]) -> int:
+    """Find 1-based line number matching a package token in a file."""
+    patterns = [
+        re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(variant)}(?![A-Za-z0-9_-])", re.I)
+        for variant in pkg_variants
+    ]
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        for pat in patterns:
+            if pat.search(line):
+                return idx
+    return 1
+
+
+def package_variants(norm_name: str) -> list[str]:
+    """Return hyphen and underscore variants for line matching."""
+    return list({norm_name, norm_name.replace("-", "_")})
+
+
+def check_dependency_spec(
+    raw_spec: str,
+    rel_file: str,
+    line_no: int,
+    findings: list[Finding],
+    modern_signals: set[str],
+) -> None:
+    """Evaluate a single dependency string against DEPS-* rules."""
+    pkg = extract_pkg_name(raw_spec)
+    if not pkg:
+        return
+    if pkg == "jax-ai-stack":
+        findings.append(
+            Finding(
+                rule_id="DEPS-001",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_spec.strip(),
+                recommendation=RULE_RECOMMENDATIONS["DEPS-001"],
+            )
+        )
+    elif pkg in EOL_PACKAGES:
+        findings.append(
+            Finding(
+                rule_id="DEPS-002",
+                severity="error",
+                file=rel_file,
+                line=line_no,
+                match=raw_spec.strip(),
+                recommendation=RULE_RECOMMENDATIONS["DEPS-002"],
+            )
+        )
+    elif pkg in HAIKU_PACKAGES:
+        findings.append(
+            Finding(
+                rule_id="DEPS-003",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_spec.strip(),
+                recommendation=RULE_RECOMMENDATIONS["DEPS-003"],
+            )
+        )
+    elif pkg in MODERN_DEPENDENCY_PACKAGES:
+        sig = MODERN_DEPENDENCY_PACKAGES[pkg]
+        if sig:
+            modern_signals.add(sig)
+
+
+def audit_requirements_txt(
+    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+) -> None:
+    """Audit a requirements*.txt file."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        check_dependency_spec(stripped, rel_file, line_no, findings, modern_signals)
+
+
+def _extract_pyproject_deps_fallback(text: str) -> list[tuple[int, str]]:
+    """Fallback dependency extraction if tomllib is absent or TOML is malformed."""
+    results: list[tuple[int, str]] = []
+    in_dep_section = False
+    in_dep_array = False
+    for line_no, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and not in_dep_array:
+            section = line.strip("[] ").lower()
+            in_dep_section = section.endswith("dependencies") or section in {
+                "project.optional-dependencies",
+                "dependency-groups",
+            }
+            continue
+        if re.match(r"^(dependencies|requires|dev-dependencies)\s*=\s*\[", line):
+            in_dep_array = "]" not in line
+            for item in re.findall(r"""["']([^"']+)["']""", line):
+                results.append((line_no, item))
+            continue
+        if in_dep_array:
+            for item in re.findall(r"""["']([^"']+)["']""", line):
+                results.append((line_no, item))
+            if "]" in line:
+                in_dep_array = False
+            continue
+        if in_dep_section and "=" in line:
+            key = line.split("=", 1)[0].strip().strip("\"'")
+            if key and key.lower() != "python":
+                results.append((line_no, key))
+    return results
+
+
+def audit_pyproject_toml(
+    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+) -> None:
+    """Audit pyproject.toml using tomllib with safe fallback."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    lines = text.splitlines()
+
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except Exception:
+            data = None
+    else:
+        data = None
+
+    if not isinstance(data, dict):
+        for line_no, spec in _extract_pyproject_deps_fallback(text):
+            check_dependency_spec(spec, rel_file, line_no, findings, modern_signals)
+        return
+
+    specs: list[str] = []
+
+    project = data.get("project")
+    if isinstance(project, dict):
+        deps = project.get("dependencies")
+        if isinstance(deps, list):
+            specs.extend(str(item) for item in deps if isinstance(item, str))
+        opt_deps = project.get("optional-dependencies")
+        if isinstance(opt_deps, dict):
+            for group in opt_deps.values():
+                if isinstance(group, list):
+                    specs.extend(str(item) for item in group if isinstance(item, str))
+
+    build_sys = data.get("build-system")
+    if isinstance(build_sys, dict):
+        reqs = build_sys.get("requires")
+        if isinstance(reqs, list):
+            specs.extend(str(item) for item in reqs if isinstance(item, str))
+
+    dep_groups = data.get("dependency-groups")
+    if isinstance(dep_groups, dict):
+        for group in dep_groups.values():
+            if isinstance(group, list):
+                specs.extend(str(item) for item in group if isinstance(item, str))
+
+    tool = data.get("tool")
+    if isinstance(tool, dict):
+        poetry = tool.get("poetry")
+        if isinstance(poetry, dict):
+            for key in ("dependencies", "dev-dependencies"):
+                tbl = poetry.get(key)
+                if isinstance(tbl, dict):
+                    specs.extend(
+                        str(pkg) for pkg in tbl.keys() if pkg.lower() != "python"
+                    )
+            groups = poetry.get("group")
+            if isinstance(groups, dict):
+                for grp in groups.values():
+                    if isinstance(grp, dict) and isinstance(
+                        grp.get("dependencies"), dict
+                    ):
+                        specs.extend(
+                            str(pkg)
+                            for pkg in grp["dependencies"].keys()
+                            if pkg.lower() != "python"
+                        )
+        pdm = tool.get("pdm")
+        if isinstance(pdm, dict) and isinstance(pdm.get("dev-dependencies"), dict):
+            for grp in pdm["dev-dependencies"].values():
+                if isinstance(grp, list):
+                    specs.extend(str(item) for item in grp if isinstance(item, str))
+
+    for spec in specs:
+        pkg = extract_pkg_name(spec)
+        if not pkg:
+            continue
+        line_no = find_line_for_package(lines, package_variants(pkg))
+        check_dependency_spec(spec, rel_file, line_no, findings, modern_signals)
+
+
+def audit_setup_cfg(
+    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+) -> None:
+    """Audit setup.cfg dependency fields."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    lines = text.splitlines()
+    parser = configparser.ConfigParser()
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return
+
+    raw_specs: list[str] = []
+    if parser.has_section("options"):
+        for opt in ("install_requires", "setup_requires"):
+            if parser.has_option("options", opt):
+                raw_specs.extend(parser.get("options", opt).splitlines())
+    if parser.has_section("options.extras_require"):
+        for _, val in parser.items("options.extras_require"):
+            raw_specs.extend(val.splitlines())
+
+    for spec in raw_specs:
+        pkg = extract_pkg_name(spec)
+        if not pkg:
+            continue
+        line_no = find_line_for_package(lines, package_variants(pkg))
+        check_dependency_spec(spec, rel_file, line_no, findings, modern_signals)
+
+
+def audit_setup_py(
+    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+) -> None:
+    """Audit setup.py via AST for install_requires/extras_require/setup_requires."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(text, filename=str(path))
+    except (OSError, SyntaxError):
+        return
+
+    target_kws = {"install_requires", "extras_require", "setup_requires"}
+
+    def _collect_strings(node: ast.AST) -> Iterable[tuple[int, str]]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            yield (node.lineno, node.value)
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for elt in node.elts:
+                yield from _collect_strings(elt)
+        elif isinstance(node, ast.Dict):
+            for val in node.values:
+                yield from _collect_strings(val)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg in target_kws:
+                    for line_no, spec in _collect_strings(kw.value):
+                        check_dependency_spec(
+                            spec, rel_file, line_no, findings, modern_signals
+                        )
+
+
+def _docstring_node_ids(tree: ast.AST) -> set[int]:
+    """Identify AST Constant nodes serving as module/class/function docstrings."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            if node.body and isinstance(node.body[0], ast.Expr):
+                val = node.body[0].value
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    ids.add(id(val))
+    return ids
+
+
+def _resolve_attr_chain(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    """Resolve an ast.Attribute or ast.Name to a canonical dotted path via aliases."""
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    if cur.id not in aliases:
+        return None
+    parts.reverse()
+    base = aliases[cur.id]
+    if parts:
+        return f"{base}.{'.'.join(parts)}"
+    return base
+
+
+def _check_canonical_symbol(
+    symbol: str,
+    raw_match: str,
+    rel_file: str,
+    line_no: int,
+    findings: list[Finding],
+    modern_signals: set[str],
+) -> None:
+    """Check a canonical dotted Python symbol against API-* rules and modern signals."""
+    # Modern signals
+    if symbol == "flax.nnx" or symbol.startswith("flax.nnx."):
+        modern_signals.add("flax.nnx")
+    elif symbol == "equinox" or symbol.startswith("equinox."):
+        modern_signals.add("equinox")
+    elif symbol == "optax" or symbol.startswith("optax."):
+        modern_signals.add("optax")
+    elif symbol == "orbax.checkpoint.v1" or symbol.startswith("orbax.checkpoint.v1."):
+        modern_signals.add("orbax")
+        modern_signals.add("orbax.checkpoint.v1")
+    elif symbol == "orbax" or symbol.startswith("orbax."):
+        modern_signals.add("orbax")
+    elif symbol == "grain" or symbol.startswith("grain."):
+        modern_signals.add("grain")
+    elif symbol == "jax.pallas" or symbol.startswith("jax.pallas."):
+        modern_signals.add("jax.pallas")
+    elif symbol == "jax.shard_map" or symbol.startswith("jax.shard_map."):
+        modern_signals.add("jax.shard_map")
+    elif symbol == "qwix" or symbol.startswith("qwix."):
+        modern_signals.add("qwix")
+    elif symbol == "tokamax" or symbol.startswith("tokamax."):
+        modern_signals.add("tokamax")
+    elif symbol == "vllm_jax" or symbol.startswith("vllm_jax."):
+        modern_signals.add("vllm_jax")
+    elif symbol == "jax.ffi" or symbol.startswith("jax.ffi."):
+        modern_signals.add("jax.ffi")
+    elif symbol in {"jax.new_ref", "jax.ref"} or symbol.startswith("jax.ref."):
+        modern_signals.add("jax.new_ref")
+    elif symbol == "jax.random.key":
+        modern_signals.add("jax.random.key")
+    elif symbol == "jax.debug.callback":
+        modern_signals.add("jax.debug.callback")
+    elif symbol == "jax.sharding.NamedSharding":
+        modern_signals.add("NamedSharding")
+    elif symbol == "tunix" or symbol.startswith("tunix."):
+        modern_signals.add("tunix")
+    elif symbol == "cutlass.jax" or symbol.startswith("cutlass.jax."):
+        modern_signals.add("cutlass.jax")
+
+    # API deprecation rules
+    if symbol.startswith("transformers."):
+        parts = symbol.split(".")
+        if parts[-1].startswith("Flax") or any(
+            seg.startswith("modeling_flax_") for seg in parts
+        ):
+            findings.append(
+                Finding(
+                    rule_id="API-001",
+                    severity="error",
+                    file=rel_file,
+                    line=line_no,
+                    match=raw_match,
+                    recommendation=RULE_RECOMMENDATIONS["API-001"],
+                )
+            )
+    elif symbol == "jax.experimental.host_callback" or symbol.startswith(
+        "jax.experimental.host_callback."
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-002",
+                severity="error",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-002"],
+            )
+        )
+    elif symbol == "jax.experimental.pallas" or symbol.startswith(
+        "jax.experimental.pallas."
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-003",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-003"],
+            )
+        )
+    elif symbol == "jax.experimental.shard_map" or symbol.startswith(
+        "jax.experimental.shard_map."
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-004",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-004"],
+            )
+        )
+    elif symbol == "jax.pmap" or symbol.startswith("jax.pmap."):
+        findings.append(
+            Finding(
+                rule_id="API-005",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-005"],
+            )
+        )
+    elif (
+        symbol == "jax.experimental.jax2tf"
+        or symbol.startswith("jax.experimental.jax2tf.")
+        or symbol == "jax2tf"
+        or symbol.startswith("jax2tf.")
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-007",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-007"],
+            )
+        )
+    elif symbol == "flax.linen" or symbol.startswith("flax.linen."):
+        findings.append(
+            Finding(
+                rule_id="API-008",
+                severity="info",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-008"],
+            )
+        )
+    elif symbol == "jax.random.PRNGKey":
+        findings.append(
+            Finding(
+                rule_id="API-009",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-009"],
+            )
+        )
+    elif symbol.endswith(".register_custom_call_target") or (
+        symbol == "register_custom_call_target"
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-010",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-010"],
+            )
+        )
+
+
+def _check_import_pkg_deprecations(
+    root_pkg: str,
+    raw_match: str,
+    rel_file: str,
+    line_no: int,
+    findings: list[Finding],
+) -> None:
+    """Catch direct Python imports of EOL/maintenance-mode packages."""
+    norm = normalize_pkg_name(root_pkg)
+    if norm in EOL_PACKAGES:
+        findings.append(
+            Finding(
+                rule_id="DEPS-002",
+                severity="error",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["DEPS-002"],
+            )
+        )
+    elif norm in {"haiku", "dm-haiku"}:
+        findings.append(
+            Finding(
+                rule_id="DEPS-003",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["DEPS-003"],
+            )
+        )
+
+
+def _is_legacy_partitioner_flag_string(value: str) -> bool:
+    """Detect retired Shardy toggle or GSPMD flag strings without matching long prose."""
+    if len(value) > 160:
+        return False
+    if "jax_use_shardy_partitioner" in value.lower():
+        return True
+    if re.search(r"(?:--[A-Za-z0-9_-]*gspmd\b|use_gspmd|enable_gspmd)", value, re.I):
+        return True
+    if re.fullmatch(r"\s*gspmd\s*", value, re.I):
+        return True
+    return False
+
+
+def audit_python_file(
+    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+) -> None:
+    """Audit a single Python source file using ast."""
+    try:
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError as exc:
+        findings.append(
+            Finding(
+                rule_id="PARSE-001",
+                severity="info",
+                file=rel_file,
+                line=exc.lineno or 1,
+                match=f"SyntaxError: {exc.msg}",
+                recommendation="Fix Python syntax error so full AST inspection can run.",
+            )
+        )
+        return
+
+    doc_ids = _docstring_node_ids(tree)
+    aliases: dict[str, str] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                raw_stmt = f"import {alias.name}" + (
+                    f" as {alias.asname}" if alias.asname else ""
+                )
+                top = alias.name.split(".", 1)[0]
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    aliases[top] = top
+                _check_import_pkg_deprecations(
+                    top, raw_stmt, rel_file, node.lineno, findings
+                )
+                _check_canonical_symbol(
+                    alias.name, raw_stmt, rel_file, node.lineno, findings, modern_signals
+                )
+
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or not node.module:
+                continue
+            mod = node.module
+            top = mod.split(".", 1)[0]
+            _check_import_pkg_deprecations(
+                top, f"from {mod} import ...", rel_file, node.lineno, findings
+            )
+            _check_canonical_symbol(
+                mod, f"from {mod} import ...", rel_file, node.lineno, findings, modern_signals
+            )
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                full = f"{mod}.{alias.name}"
+                local = alias.asname or alias.name
+                aliases[local] = full
+                raw_stmt = f"from {mod} import {alias.name}"
+                _check_canonical_symbol(
+                    full, raw_stmt, rel_file, node.lineno, findings, modern_signals
+                )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            resolved = _resolve_attr_chain(node, aliases)
+            if resolved:
+                _check_canonical_symbol(
+                    resolved,
+                    ast.unparse(node) if hasattr(ast, "unparse") else resolved,
+                    rel_file,
+                    node.lineno,
+                    findings,
+                    modern_signals,
+                )
+            elif node.attr == "register_custom_call_target":
+                findings.append(
+                    Finding(
+                        rule_id="API-010",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=f"*.{node.attr}",
+                        recommendation=RULE_RECOMMENDATIONS["API-010"],
+                    )
+                )
+            if re.search(
+                r"(?:jax_use_shardy_partitioner|use_gspmd|enable_gspmd)", node.attr, re.I
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="API-006",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=node.attr,
+                        recommendation=RULE_RECOMMENDATIONS["API-006"],
+                    )
+                )
+
+        elif isinstance(node, ast.Name):
+            if node.id == "register_custom_call_target":
+                findings.append(
+                    Finding(
+                        rule_id="API-010",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=node.id,
+                        recommendation=RULE_RECOMMENDATIONS["API-010"],
+                    )
+                )
+            elif node.id in aliases:
+                _check_canonical_symbol(
+                    aliases[node.id],
+                    node.id,
+                    rel_file,
+                    node.lineno,
+                    findings,
+                    modern_signals,
+                )
+            if re.search(
+                r"(?:jax_use_shardy_partitioner|use_gspmd|enable_gspmd)", node.id, re.I
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="API-006",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=node.id,
+                        recommendation=RULE_RECOMMENDATIONS["API-006"],
+                    )
+                )
+
+        elif isinstance(node, ast.keyword) and node.arg:
+            if re.search(
+                r"(?:jax_use_shardy_partitioner|use_gspmd|enable_gspmd)", node.arg, re.I
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="API-006",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=f"{node.arg}=...",
+                        recommendation=RULE_RECOMMENDATIONS["API-006"],
+                    )
+                )
+
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in doc_ids
+        ):
+            if _is_legacy_partitioner_flag_string(node.value):
+                findings.append(
+                    Finding(
+                        rule_id="API-006",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=node.value.strip(),
+                        recommendation=RULE_RECOMMENDATIONS["API-006"],
+                    )
+                )
+
+
+def audit_config_flags(
+    path: Path, rel_file: str, findings: list[Finding]
+) -> None:
+    """Scan non-Python config/shell files for retired Shardy/GSPMD flags."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    flag_pat = re.compile(
+        r"(?:jax_use_shardy_partitioner|--[A-Za-z0-9_-]*gspmd\b|use_gspmd|enable_gspmd|"
+        r"""["']\s*gspmd\s*["']|[:=]\s*gspmd\b)""",
+        re.I,
+    )
+    for line_no, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", "//")):
+            continue
+        m = flag_pat.search(stripped)
+        if m:
+            findings.append(
+                Finding(
+                    rule_id="API-006",
+                    severity="warning",
+                    file=rel_file,
+                    line=line_no,
+                    match=stripped[:120],
+                    recommendation=RULE_RECOMMENDATIONS["API-006"],
+                )
+            )
+
+
+def _is_requirements_file(path: Path) -> bool:
+    name = path.name.lower()
+    if fnmatch.fnmatch(name, "requirements*.txt"):
+        return True
+    if path.parent.name.lower() == "requirements" and name.endswith(".txt"):
+        return True
+    return False
+
+
+def _should_scan_file(path: Path) -> bool:
+    name = path.name.lower()
+    if path.suffix.lower() == ".py":
+        return True
+    if name in {"pyproject.toml", "setup.cfg", "setup.py"} or _is_requirements_file(
+        path
+    ):
+        return True
+    if path.suffix.lower() in CONFIG_EXTENSIONS:
+        return True
+    return False
+
+
+def collect_target_files(target: Path) -> list[Path]:
+    """Collect scannable files from a file or directory target."""
+    if target.is_file():
+        return [target]
+    files: list[Path] = []
+    for root, dirnames, filenames in os.walk(target):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in IGNORED_DIRS and not d.endswith(".egg-info")
+        )
+        for fname in sorted(filenames):
+            fpath = Path(root) / fname
+            if _should_scan_file(fpath):
+                files.append(fpath)
+    return files
+
+
+def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
+    """Run all audit checks on target file or directory."""
+    files = collect_target_files(target)
+    findings: list[Finding] = []
+    modern_signals: set[str] = set()
+    base_dir = target.parent if target.is_file() else target
+
+    for fpath in files:
+        try:
+            rel_file = fpath.relative_to(base_dir).as_posix()
+        except ValueError:
+            rel_file = fpath.name
+        name = fpath.name.lower()
+        suffix = fpath.suffix.lower()
+
+        if name == "pyproject.toml":
+            audit_pyproject_toml(fpath, rel_file, findings, modern_signals)
+        elif _is_requirements_file(fpath):
+            audit_requirements_txt(fpath, rel_file, findings, modern_signals)
+        elif name == "setup.cfg":
+            audit_setup_cfg(fpath, rel_file, findings, modern_signals)
+        elif name == "setup.py":
+            audit_setup_py(fpath, rel_file, findings, modern_signals)
+
+        if suffix == ".py":
+            audit_python_file(fpath, rel_file, findings, modern_signals)
+
+        if suffix in CONFIG_EXTENSIONS:
+            audit_config_flags(fpath, rel_file, findings)
+
+    # Deduplicate findings by (rule_id, file, line) while preserving deterministic order
+    seen: set[tuple[str, str, int]] = set()
+    deduped: list[Finding] = []
+    for finding in sorted(findings, key=lambda f: (f.file, f.line, f.rule_id)):
+        key = (finding.rule_id, finding.file, finding.line)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(finding)
+
+    return len(files), deduped, sorted(modern_signals)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="audit_jax_project.py",
+        description=(
+            "Audit a Python/JAX repository or file against late-2026 JAX AI Stack "
+            "standards (JAX 0.12+, Shardy, Flax NNX, Optax, Orbax v1, Grain, Pallas)."
+        ),
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Path to a repository directory or single file to audit (default: .).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit audit report as JSON.",
+    )
+    parser.add_argument(
+        "--severity",
+        choices=["error", "warning", "info"],
+        default="info",
+        help="Minimum finding severity to include in output (default: info).",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=["error", "warning", "none"],
+        default="none",
+        help=(
+            "Exit with code 1 when findings at or above this severity exist "
+            "(default: none)."
+        ),
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    target = Path(args.path)
+    if not target.exists():
+        print(f"Error: target path does not exist: {target}", file=sys.stderr)
+        return 2
+
+    files_scanned, all_findings, modern_signals = audit_target(target)
+    min_level = SEVERITY_ORDER[args.severity]
+    filtered = [
+        f for f in all_findings if SEVERITY_ORDER[f.severity] >= min_level
+    ]
+
+    summary = {
+        "error": sum(1 for f in filtered if f.severity == "error"),
+        "warning": sum(1 for f in filtered if f.severity == "warning"),
+        "info": sum(1 for f in filtered if f.severity == "info"),
+    }
+
+    if args.json:
+        payload = {
+            "target": str(target),
+            "files_scanned": files_scanned,
+            "summary": summary,
+            "modern_signals": modern_signals,
+            "findings": [asdict(f) for f in filtered],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"JAX 2026 Audit Target: {target}")
+        print(f"Files scanned: {files_scanned}")
+        print(
+            f"Summary: {summary['error']} error(s), "
+            f"{summary['warning']} warning(s), {summary['info']} info"
+        )
+        if modern_signals:
+            print(f"Modern signals detected: {', '.join(modern_signals)}")
+        if not filtered:
+            print("No deprecated patterns or legacy dependencies found.")
+        else:
+            print("\nFindings:")
+            for item in filtered:
+                print(
+                    f"  [{item.severity.upper()}] {item.rule_id} "
+                    f"{item.file}:{item.line} -> {item.match}"
+                )
+                print(f"    Recommendation: {item.recommendation}")
+
+    if args.fail_on == "error" and summary["error"] > 0:
+        return 1
+    if args.fail_on == "warning" and (summary["error"] > 0 or summary["warning"] > 0):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
