@@ -28,7 +28,7 @@ When verifying exact API promotions, flag removals, or recent releases, inspect 
 | **JAX** | `jax-ml/jax` | `CHANGELOG.md`, `docs/` (promotions like `jax.pallas`, `jax.shard_map`, Shardy, `jax.new_ref`, `HiJAX`) |
 | **Flax NNX** | `google/flax` | `docs/`, `CHANGELOG.md` (`nnx`, `nnx.bridge`, `nnx.Rngs`) |
 | **Optax** | `google-deepmind/optax` | `docs/`, `CHANGELOG.md` (Muon, Shampoo, L-BFGS) |
-| **Orbax** | `google/orbax` | `checkpoint/CHANGELOG.md`, `docs/` (`orbax.checkpoint.v1`, OCDBT, `CheckpointLayout` Safetensors, NSE export) |
+| **Orbax** | `google/orbax` | `checkpoint/CHANGELOG.md`, `docs/` (`orbax.checkpoint.v1`, OCDBT, `CheckpointLayout` Safetensors, XSE (formerly NSE) export) |
 | **Grain** | `google/grain` | `CHANGELOG.md`, `docs/` (`MapDataset`, `IterDataset`, atomic iterator checkpointing) |
 | **Qwix** | `google/qwix` | `README.md`, `docs/` (`QuantizationRule`, PTQ/QAT/LoRA/ODML, `fp8`/`int4`/`nf4`) |
 | **Tunix** | `google/tunix` | `README.md`, `docs/` (GRPO, GSPO, Agentic RL, Gemma 4) |

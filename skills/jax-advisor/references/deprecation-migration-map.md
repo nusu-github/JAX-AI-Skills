@@ -12,8 +12,8 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 | Legacy Library / API | Audit Rule | 2026 Status | Recommended Migration Target |
 | :--- | :--- | :--- | :--- |
 | **`jax-ai-stack` metapackage** | `DEPS-001` | **Frozen at `2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`) | Pin individual packages explicitly (`jax>=0.12.1`, `flax>=0.12.12`, `optax>=0.2.9`, `orbax-checkpoint>=0.11.40`, `grain>=0.2.18`). |
-| **HF `transformers` `Flax*` (`FlaxAutoModel`, `FlaxPreTrainedModel`)** | `API-001` | **Removed** (Transformers v5, Dec 2025; PyTorch-only) | Direct **Safetensors** load (`Orbax v1 CheckpointLayout`) into **Bonsai**, **MaxText**, **EasyDeL**, **Tunix**, **Keras 3**, or run PyTorch code via **`torchax`**. |
-| **JetStream** | `DEPS-002` | **Archived read-only** (Feb 1, 2026) | **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`). |
+| **HF `transformers` `Flax*` (`FlaxAutoModel`, `FlaxPreTrainedModel`)** | `API-001` | **Removed** (Transformers v5, Dec 2025; PyTorch-only) | Direct **Safetensors** load (`Orbax v1 CheckpointLayout`) into **Bonsai**, **MaxText**, **EasyDeL**, **Tunix**, **Keras 3**, or run PyTorch code via **`TorchTPU` OSS** (`device_map="tpu"`) / **`torchax`**. |
+| **JetStream** | `DEPS-002` | **Archived read-only** (Feb 1, 2026) | **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`) with **`llm-d 1.0` + `TPU Sync`**. |
 | **JAXopt** (`jaxopt`) | `DEPS-002` | **EOL / Unmaintained** (PyPI notice) | **Optax** (`0.2.9` L-BFGS, projections, losses) or **Optimistix** (nonlinear optimization, root finding, least squares, implicit diff). |
 | **Haiku (`dm-haiku`)** | `DEPS-003` | **Maintenance mode** | **Flax NNX** (`flax.nnx`) or **Equinox**. |
 | **Flax Linen (`flax.linen`)** | `API-008` | **Maintenance mode** (split docs; avoid in new code) | **Flax NNX** (`flax.nnx`); migrate incrementally via **`flax.nnx.bridge`**. |
@@ -148,6 +148,7 @@ Because `transformers>=5.0` (Dec 2025) removed `FlaxAutoModel` and all `Flax*` c
    - Run existing PyTorch components on TPU quickly using **`torchax` + Pallas Attention**, profile with **XProf / Managed XProf**, and selectively rewrite only profiler-verified latency bottlenecks into pure JAX (Visko blueprint: **5.8x audio speedup**, achieving **1.07x real-time playback at 18 fps** on one TPU slice).
    - **Continuous batch=1 video/world-model rules**: Use **Ulysses context parallelism** (beats TP and Ring Attention at `batch=1`), stay in **native BF16** (avoids cross-chunk FP8 error accumulation), and enable **persistent XLA compilation caching**.
    - **Video diffusion hardening (Lightricks lessons)**: Unit-test sharding logic on a **single cheap CPU** before reserving TPUs, wrap diffusion loops in **`lax.fori_loop`** to shrink compile time and HBM overhead, and benchmark MFU against **MaxText**.
+   - **Engineering discipline ([jax-engineering-principles.md](jax-engineering-principles.md))**: Separate domain math from imperative PyTorch execution mechanics ([`J-JAX-SHAPED`](jax-engineering-principles.md#J-JAX-SHAPED)), retire temporary `torchax` / `nnx.bridge` seams once parity passes to prevent dual-path wrapper bloat ([`J-SINGLE-PATH`](jax-engineering-principles.md#J-SINGLE-PATH)), and verify sharding, autodiff, and export contracts ([`J-INVARIANT-TESTS`](jax-engineering-principles.md#J-INVARIANT-TESTS)).
 
 ## 3. Large-Scale Multi-Agent TF-to-JAX Migration Playbook (Google 6.4x-8x Blueprint)
 
@@ -163,3 +164,5 @@ Single-agent one-shot rewrites routinely fail on multi-file, thousands-of-lines 
 
 1. **Quantitative Gate — Algorithmic Gradient Ascent Parity**: Rather than relying on random smoke-test tensors, run **algorithmic gradient ascent** over inputs to actively search for the **maximum numerical discrepancy** between original TF and migrated JAX layers (catching subtle broadcast, precision, or boundary-case divergence).
 2. **Qualitative Gate — Blind-Audit LLM Judge**: Score migrated modules via an independent **blind-audit LLM Judge** against a framework-agnostic architectural checklist (idiomatic pure functional structure, explicit PRNG keys/sharding, zero hidden mutable state leaks or deprecated APIs).
+
+Pair every migrated component with [jax-engineering-principles.md](jax-engineering-principles.md): separate pure domain math from legacy execution mechanics ([`J-JAX-SHAPED`](jax-engineering-principles.md#J-JAX-SHAPED)), remove dual legacy/modern wrapper seams once verified ([`J-SINGLE-PATH`](jax-engineering-principles.md#J-SINGLE-PATH)), and back gradient-ascent parity with sharding, `check_grads`, and `assert_max_traces` checks ([`J-INVARIANT-TESTS`](jax-engineering-principles.md#J-INVARIANT-TESTS)).

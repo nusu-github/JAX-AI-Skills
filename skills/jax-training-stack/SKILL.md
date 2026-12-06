@@ -1,6 +1,6 @@
 ---
 name: jax-training-stack
-description: "Guides 2026 JAX AI Stack training workflows across Flax NNX (0.12.12+), Equinox, Optax (0.2.9), Orbax v1 (0.11.40+), Grain (0.2.18+), Cloud Pathways GA, MaxText, MaxDiffusion, Bonsai, Tunix (0.1.8+), and SciML (Diffrax, Optimistix, Lineax). Use when authoring models, optimizers, checkpoints, data pipelines, or pretraining/RL/SciML jobs. Do not use for stack selection or audits (use jax-advisor), Shardy/shard_map/Refs (use jax-core-sharding), Pallas/Tokamax/Qwix/XProf (use jax-kernels-perf), or vLLM-JAX/NSE/Safetensors/torchax (use jax-serving-interop)."
+description: "Guides 2026 JAX AI Stack training workflows across Flax NNX (0.12.12+), Equinox, Optax (0.2.9), Orbax v1 (0.11.40+), Grain (0.2.18+), Cloud Pathways GA, MaxText, MaxDiffusion, Bonsai, Tunix (0.1.8+), and SciML (Diffrax, Optimistix, Lineax). Use when authoring models, optimizers, checkpoints, data pipelines, or pretraining/RL/SciML jobs. Do not use for stack selection or audits (use jax-advisor), Shardy/shard_map/Refs (use jax-core-sharding), Pallas/Tokamax/Qwix/XProf (use jax-kernels-perf), or vLLM-JAX/XSE/Safetensors/torchax (use jax-serving-interop)."
 license: Apache-2.0
 ---
 
@@ -86,6 +86,9 @@ ds_iter = iter(grain.MapDataset.range(1000).seed(0).shuffle().to_iter_dataset().
 ckptr = ocp.training.Checkpointer("/tmp/run_ckpts")
 ```
 
+- **Pure Step & Async Hot Loop (`J-SANS-IO-STEP`, `J-ASYNC-HOTPATH`)**: Keep `train_step` strictly pure and separate from Grain iteration, Orbax I/O, and logging so CPU unit tests run fast (`XLA_FLAGS="--xla_force_host_platform_device_count=8"`). Avoid per-step `.item()`/`float()`/`print()` syncs inside compiled loops; log scalars at fixed intervals.
+- **Single Migration Path (`J-SINGLE-PATH`)**: Retire `nnx.bridge` seams and duplicate wrappers once Linen modules finish migrating (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
+
 ### Cloud Pathways GA, 3-Layer Goodput & RL Fleet Scaling
 
 ```bash
@@ -105,6 +108,7 @@ export JAX_COMPILATION_CACHE_DIR="gs://<bucket>/xla-compile-cache"
 - **Never** start new code on `flax.linen`, `dm-haiku`, `jaxopt` (EOL), `T5X`, `PaxML`/`Praxis`, `Trax`, `Objax`, or `Elegy`.
 - **Never** store NNX submodules in plain Python `list` or `dict` on Flax `0.12+`; wrap them in `nnx.List([...])` and `nnx.Dict({...})` so PyGraph traversal tracks parameters.
 - **Never** omit `wrt=` in `nnx.Optimizer(...)` or `model` in `optimizer.update(model, grads)` on Flax `0.12+`.
+- **Never** mix Grain/Orbax/telemetry I/O or per-step `.item()`/`print()` syncs inside compiled `train_step` (`J-SANS-IO-STEP`, `J-ASYNC-HOTPATH`), or keep permanent `nnx.bridge` dual wrappers after migration (`J-SINGLE-PATH`).
 - **Never** load distributed checkpoints without an `abstract_state` contract when topology/sharding or dtype changes across runs.
 - **Never** leave the data loader uncheckpointed in long runs; checkpoint Grain's `DatasetIterator` atomically with Orbax so crashes or loss spikes rewind to the exact sample.
 - **Never** allocate multi-slice TPUs without persistent GCS compilation caching, a single-CPU sharding test (`lax.fori_loop` for repeated blocks), or `tpu-sync-jax` + `llm-d 1.0` time-slicing for large RL loops.

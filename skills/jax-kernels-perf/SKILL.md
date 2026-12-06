@@ -89,7 +89,8 @@ def fused_moe_proj(x, rms_w, experts_w, group_sizes):
 
 - **`jax.pallas` (top-level in JAX 0.12.1)**: TensorCore `jax.pallas.tpu` (`VMEM`/`SMEM`/`HBM` DMA pipelining via `pl.kernel` + `pltpu.emit_pipeline`), SparseCore `jax.pallas.tpu_sc` (`VectorSubcoreMesh`), **TPU 8i CAE** collectives (Pallas/Mosaic), `@fuser.fuse` VMEM prologue/epilogue fusion, and `jax.pallas.mosaic_gpu` (`plgpu.kernel`, TMA, 2CTA MMA).
 - **NVIDIA CuTe DSL (`nvidia-cutlass-dsl[cu13]`, CUTLASS 4.4+)**: Author `@cute.kernel` / `@cute.jit` in Python; invoke via `cutlass.jax.cutlass_call` with `jit`, `shard_map`, `vmap`, and `jax.export`.
-- **`jax.ffi` (`jax.ffi.ffi_call`, `register_ffi_target`)**: Typed C++/CUDA FFI replacing legacy XLA custom calls; wrap in `HiPrim` + `shard_map`.
+- **`jax.ffi` (`jax.ffi.ffi_call`, `register_ffi_target`)**: Typed C++/CUDA FFI replacing legacy XLA custom calls; wrap in `HiPrim` + `shard_map`. Keep numerical and domain logic inside JAX or the core C++/CUDA library—FFI handlers only validate/translate buffers, shapes, streams, and error status (`J-FFI-BOUNDARY`).
+- **Document Hardware & Compiler Constants (`J-DOCUMENTED-MAGIC`)**: Comment *why* Pallas `block_shape`/VMEM tile sizes, `XLA_FLAGS`, and quantization epsilons were chosen and what breaks if altered (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
 
 ## 5. Hardware Targeting Reference (Late 2026)
 
@@ -108,6 +109,7 @@ def fused_moe_proj(x, rms_w, experts_w, group_sizes):
 - **Never** import `jax.experimental.pallas` or legacy XLA custom calls (`api_version=0`); use `jax.pallas` and `jax.ffi`.
 - **Never** enable Stochastic Rounding during inference (use deterministic RTN), omit `jax.random.key(...)` seeding, or force FP8 on continuous real-time video streams (use native BF16).
 - **Never** set `CUDA_DEVICE_MAX_CONNECTIONS=1` on Blackwell, treat Qwix fake-quant QAT as quantized bwd speed, call `jax.jit` inside `fuser.Fusion`, or install `jax-ai-stack`.
+- **Never** embed business/numerical logic inside `jax.ffi` translation glue (`J-FFI-BOUNDARY`) or leave hardware-coupled `XLA_FLAGS`, Pallas tile sizes, or quantization epsilons undocumented (`J-DOCUMENTED-MAGIC`).
 
 ## 7. Deep-Dive Reference Guides
 

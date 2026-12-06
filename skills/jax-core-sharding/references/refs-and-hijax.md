@@ -204,3 +204,48 @@ def verify_step_outputs(tree_a, tree_b, logits):
   chex.assert_shape(logits, (None, None, 32000))
   chex.assert_trees_all_close(tree_a, tree_b, atol=1e-5)
 ```
+
+### Typed PyTrees, `jax.eval_shape`, & Invariant Tests (`J-STRONG-TYPES`, `J-INVARIANT-TESTS`)
+
+Model parameters and optimizer state as typed PyTrees (`flax.struct.dataclass` or `typing.NamedTuple`) instead of untyped `dict`s, validate output shapes and `NamedSharding` before HBM allocation with `jax.eval_shape`, and guard transformations with trace, autodiff, and sharding-parity invariants (see [jax-engineering-principles.md](../../jax-advisor/references/jax-engineering-principles.md)):
+
+```python
+from typing import NamedTuple
+import chex
+import jax
+import jax.numpy as jnp
+from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.test_util import check_grads
+
+class LinearState(NamedTuple):  # or @flax.struct.dataclass
+  weight: jax.Array
+  bias: jax.Array
+
+def forward(state: LinearState, x: jax.Array) -> jax.Array:
+  return x @ state.weight + state.bias
+
+# Place @jax.jit outermost above @chex.assert_max_traces(n=1) so it counts traces, not calls
+jitted_forward = jax.jit(chex.assert_max_traces(forward, n=1))
+
+def verify_invariants(state: LinearState, x: jax.Array) -> None:
+  # 1. Abstract shape & sharding check before reserving TPU/GPU slices
+  mesh = jax.make_mesh((jax.device_count(),), ("data",))
+  with jax.set_mesh(mesh):
+    rep = NamedSharding(mesh, P())
+    state_sharded = jax.tree.map(lambda a: jax.device_put(a, rep), state)
+    x_sharded = jax.device_put(x, NamedSharding(mesh, P("data", None)))
+    y_abs = jax.eval_shape(forward, state_sharded, x_sharded)
+    assert y_abs.shape == (x.shape[0], state.bias.shape[0])
+    assert y_abs.sharding.spec == P("data", None)
+
+    # 2. 1-device reference vs multi-device sharded numerical parity + max-1 trace guard
+    dev0 = jax.devices()[0]
+    y_ref = forward(jax.tree.map(lambda a: jax.device_put(a, dev0), state), jax.device_put(x, dev0))
+    y_sharded = jitted_forward(state_sharded, x_sharded)
+    _ = jitted_forward(state_sharded, x_sharded)  # Second call must reuse cached trace
+    chex.assert_trees_all_close(y_ref, y_sharded, rtol=1e-5, atol=1e-5)
+
+  # 3. Finite-difference vs reverse-mode autodiff check
+  check_grads(lambda w: jnp.sum(forward(LinearState(w, state.bias), x) ** 2), (state.weight,), order=1, modes=("rev",))
+```
+

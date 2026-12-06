@@ -1,0 +1,178 @@
+# JAX AI Engineering Principles
+
+Canonical engineering rules for writing, porting, testing, and documenting idiomatic JAX 0.12+ systems.
+
+## Golden Rule & Applicability
+
+- **`must` vs `should`**: Rules marked **`must`** protect trace-time soundness, collective/numerical correctness, async device throughput, or API compatibility. Rules marked **`should`** establish strong defaults that adapt when profiling, hardware constraints, or existing module conventions justify an exception.
+- **Spirit over letter**: Apply principles proportionally to task scope. Never launch unsolicited repo-wide rewrites during a surgical bug fix; preserve surrounding patterns unless refactoring is explicitly requested.
+
+## Quick Checklist
+
+| ID | Level | Rule Summary |
+| :--- | :--- | :--- |
+| [J-JAX-SHAPED](#J-JAX-SHAPED) | `must` / `should` | Separate domain math from imperative mechanics when authoring or porting to JAX. |
+| [J-SINGLE-PATH](#J-SINGLE-PATH) | `should` | Expose one canonical implementation path; retire migration seams after parity passes. |
+| [J-FFI-BOUNDARY](#J-FFI-BOUNDARY) | `must` / `should` | Keep computation in JAX or core libraries; FFI/PJRT glue only translates buffers and status. |
+| [J-STRONG-TYPES](#J-STRONG-TYPES) | `must` / `should` | Prefer typed PyTrees, outermost `@jax.jit` above `@jaxtyped`, `jax.eval_shape`, and `AxisType.Explicit`. |
+| [J-DOCUMENTED-MAGIC](#J-DOCUMENTED-MAGIC) | `should` | Document why hardware- and compiler-coupled constants were chosen and what breaks if altered. |
+| [J-SANS-IO-STEP](#J-SANS-IO-STEP) | `must` / `should` | Separate pure JAX step math from Grain/Orbax/logging I/O; run local CPU sharding tests. |
+| [J-INVARIANT-TESTS](#J-INVARIANT-TESTS) | `must` / `should` | Test mathematical, compilation, and sharding invariants—never tautological mirrors. |
+| [J-PROFILE-FIRST](#J-PROFILE-FIRST) | `should` | Profile hot paths with XProf or `nsys-jax` before dropping down abstraction levels. |
+| [J-ASYNC-HOTPATH](#J-ASYNC-HOTPATH) | `must` | Keep compiled hot loops free of `.item()`, `float()`, `np.asarray()`, `block_until_ready()`, and `print()`. |
+| [J-NO-META-DOCS](#J-NO-META-DOCS) | `should` | Document the end-state architecture and contracts, never migration diaries or agent self-reports. |
+| [J-CONCISE-DOCS](#J-CONCISE-DOCS) | `should` | Lead with a ~15-word summary plus explicit shape, sharding, example, and error contracts. |
+
+---
+
+## Core Principles
+
+<a id="J-JAX-SHAPED"></a>
+### J-JAX-SHAPED: JAX Code Solves JAX Problems (`must` / `should`)
+
+**Why:** Literal 1-to-1 ports of PyTorch/TF/NumPy execution mechanics trigger graph unrolling, recompilation storms, host stalls, and silent state or RNG bugs.
+
+Separate domain math from execution mechanics when porting or writing models. Express computations as pure array transformations over static shapes and global shardings rather than imperative Python control flow or manual per-rank plumbing:
+
+| Imperative / Legacy Pattern | Idiomatic JAX 0.12+ Pattern | Why / Guardrail |
+| :--- | :--- | :--- |
+| Python `for`-loops over steps/layers | `jax.lax.scan` or `jax.lax.fori_loop` | Prevents graph unrolling, long compile times, and HBM bloat |
+| Data-dependent `if`/`else` on arrays | `jax.lax.cond`, `jax.lax.switch`, or `jnp.where` | Avoids `TracerBoolConversionError` inside `@jax.jit` (`must`) |
+| In-place mutation / hidden state / global RNG | Pure fn + `x.at[...].set(v)` or scoped `jax.new_ref`; explicit `jax.random.key` | Avoids aliasing traps and frozen trace-time `random`/`np.random` (`must`) |
+| Dynamic shapes inside loops | Static padding / length bucketing; `jax.export.symbolic_shape` at export | Avoids per-shape recompilation while supporting polymorphic serving |
+| Per-step `.item()` / `print()` in `@jit`/hot loops | `jax.debug.callback` or cadence-throttled host telemetry | Preserves asynchronous device dispatch (`must`) |
+| Manual `DataLoader` + DDP rank plumbing | **Grain** (`IterDataset`) + global `NamedSharding` / **Shardy** | Gives deterministic checkpoint replay and compiler-managed collectives |
+
+<a id="J-SINGLE-PATH"></a>
+### J-SINGLE-PATH: Expose One Canonical Implementation Path (`should`)
+
+**Why:** Retaining parallel legacy and modern wrappers after refactoring doubles maintenance cost and breeds behavioral drift.
+
+Expose one canonical implementation path per module. Treat `flax.nnx.bridge` (during Linen-to-NNX migrations) and `torchax` (during staged PyTorch-to-JAX ports) strictly as temporary transition seams, and remove the legacy path once parity invariants pass.
+
+<a id="J-FFI-BOUNDARY"></a>
+### J-FFI-BOUNDARY: Keep Computation in JAX/Core Modules; FFI Layers Only Translate (`must` / `should`)
+
+**Why:** Embedding numerical or business logic inside FFI glue couples domain algorithms to ABI internals and blocks standalone testing.
+
+Keep domain math and numerical algorithms in JAX or a standalone core library; FFI wrappers **must** only marshal buffer descriptors, validate shapes/dtypes/layouts, and translate error statuses. This applies equally to in-process `jax.ffi` handlers (`register_ffi_target` / `ffi_call`) and Python-free **Direct PJRT C API** or **XSE** binaries in C++, Rust, or Go (where logic lives in the exported StableHLO graph or core module).
+
+<a id="J-STRONG-TYPES"></a>
+### J-STRONG-TYPES: Prefer Typed PyTrees, `jaxtyping`, and `AxisType.Explicit` (`must` / `should`)
+
+**Why:** Untyped dictionaries defer structural failures to runtime, and implicit sharding axes hide expensive compiler-inserted resharding until profiling.
+
+Model structured state as typed PyTrees (`nnx.Module`, `equinox.Module`, `flax.struct.dataclass`, or `NamedTuple`) instead of raw dicts. Annotate array shapes/dtypes with `jaxtyping`, placing `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` (`must` so checks execute once at trace time with zero runtime overhead; omit `from __future__ import annotations`). Validate layouts with `jax.eval_shape` and `AxisType.Explicit` meshes so `jax.typeof(x).sharding` catches silent all-gathers at trace time:
+
+```python
+from beartype import beartype
+from flax import struct
+import jax
+import jax.numpy as jnp
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+from jaxtyping import Array, Float, jaxtyped
+
+@struct.dataclass
+class Weights:
+  w: Float[Array, "d_in d_out"]
+
+@jax.jit
+@jaxtyped(typechecker=beartype)
+def project(state: Weights, x: Float[Array, "b d_in"]) -> Float[Array, "b d_out"]:
+  return jnp.dot(x, state.w, out_sharding=P("data", None))
+
+mesh = jax.make_mesh((1, 1), ("data", "model"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+jax.set_mesh(mesh)
+out_aval = jax.eval_shape(
+    project,
+    Weights(jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=NamedSharding(mesh, P("model", None)))),
+    jax.ShapeDtypeStruct((2, 8), jnp.float32, sharding=NamedSharding(mesh, P("data", "model"))),
+)
+```
+
+<a id="J-DOCUMENTED-MAGIC"></a>
+### J-DOCUMENTED-MAGIC: Document Hardware- and Compiler-Coupled Magic Constants (`should`)
+
+**Why:** Unexplained tuning constants invite blind edits that cause VMEM OOMs, collective regressions, or low-precision instability.
+
+Document *why* each hardware- or compiler-coupled constant was chosen and *what breaks* if altered: `XLA_FLAGS` (async collective thresholds, host device count, compile cache flags), Pallas `block_shape` / VMEM tile sizes (TPU MXU `8x128` lanes, SRAM capacity), mesh axis dimensions (e.g., `TP=2` matching Ironwood dual-chiplet link), quantization epsilons, and LR warmup steps.
+
+<a id="J-SANS-IO-STEP"></a>
+### J-SANS-IO-STEP: Separate Pure JAX Step Math from Data, Checkpoint, and Telemetry I/O (`must` / `should`)
+
+**Why:** Coupling compiled step functions to filesystems, dataloaders, or remote logging prevents fast local CPU tests and tangles compilation boundaries with side effects.
+
+Keep `loss_fn`, `train_step`, and `eval_step` strictly pure over PyTrees and arrays (`(state, batch, key) -> (next_state, metrics)`). Run **Grain** pipelines, **Orbax v1** / GCS / Lustre checkpoints, and telemetry logging outside `@jax.jit`. This enables fast local distributed CPU tests via `XLA_FLAGS="--xla_force_host_platform_device_count=8"` (set before `import jax`) or `chex.set_n_cpu_devices(8)`.
+
+<a id="J-INVARIANT-TESTS"></a>
+### J-INVARIANT-TESTS: Test Mathematical, Compilation, and Sharding Invariants — Never Tautologies (`must` / `should`)
+
+**Why:** Tests that mirror hardcoded constants or copy production formulas pass even when autodiff, sharding, or exports silently break.
+
+Verify behavioral invariants, numerical properties, and compilation contracts rather than restating formulas:
+
+```python
+import chex
+import jax
+import jax.export
+import jax.numpy as jnp
+import jax.test_util
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+# Run with XLA_FLAGS="--xla_force_host_platform_device_count=4" (before import jax)
+def loss_fn(w, x):
+  return jnp.mean(jnp.tanh(x @ w) ** 2)
+
+w = jnp.full((8, 4), 0.25, dtype=jnp.float32)
+x = jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 32.0
+
+# (a) 1-device vs N-device NamedSharding numerical parity
+ref = loss_fn(w, x)
+mesh = jax.make_mesh((jax.device_count(),), ("data",), axis_types=(AxisType.Explicit,))
+sharded_out = jax.jit(loss_fn)(
+    jax.device_put(w, NamedSharding(mesh, P())),
+    jax.device_put(x, NamedSharding(mesh, P("data", None))),
+)
+chex.assert_trees_all_close(sharded_out, ref, atol=1e-5)
+
+# (b) Autodiff check (forward + reverse vs finite differences)
+jax.test_util.check_grads(loss_fn, (w, x), order=1, modes=("fwd", "rev"), atol=1e-3, rtol=1e-3)
+
+# (c) Eager / jit / jax.export StableHLO round-trip parity
+jit_fn = jax.jit(loss_fn)
+blob = jax.export.export(jit_fn)(w, x).serialize()
+chex.assert_trees_all_close(jit_fn(w, x), jax.export.deserialize(blob).call(w, x), atol=1e-6)
+
+# (d) Recompilation guard (max 1 trace) + finite output check
+guarded = jax.jit(chex.assert_max_traces(loss_fn, n=1))
+for scale in (1.0, 2.0):
+  chex.assert_tree_all_finite(guarded(w, x * scale))
+```
+
+<a id="J-PROFILE-FIRST"></a>
+### J-PROFILE-FIRST: Profile Hot Paths Before Descending Abstraction Levels (`should`)
+
+**Why:** Hand-writing low-level kernels before measuring optimizes non-bottlenecks and discards XLA cross-op fusion.
+
+Capture traces first with **XProf** (<1% TPU overhead), **GKE Managed XProf** (live Ray TPU workers), or **Nsight Systems (`nsys-jax`)** before moving down the Continuum of Abstraction: `JAX + XLA/Shardy` -> drop-in **Tokamax / Qwix** -> `jax.pallas` / **CuTe DSL** / `jax.ffi`.
+
+<a id="J-ASYNC-HOTPATH"></a>
+### J-ASYNC-HOTPATH: Keep Compiled Hot Loops Free of Host Synchronization and Noisy Prints (`must`)
+
+**Why:** Per-step host reads stall asynchronous device dispatch, while bare `print()` inside `@jit` runs once at trace time and logs tracer metadata instead of values.
+
+Never call `.item()`, `float()`, `np.asarray()`, `jax.block_until_ready()`, or bare `print()` inside `@jax.jit` or tight training loops. Accumulate metrics on device via `jax.new_ref` or returned scalars, and emit telemetry via `jax.debug.callback` or host logging at fixed intervals.
+
+<a id="J-NO-META-DOCS"></a>
+### J-NO-META-DOCS: Document the End-State, Not Migration Diaries or Agent Self-Reports (`should`)
+
+**Why:** Version-delta prose ("Changed from X to Y") and status logs bloat context windows and go stale as soon as code evolves.
+
+Document the current end-state design, invariants, and interfaces directly; keep release notes and refactor history in Git commits and `CHANGELOG.md`.
+
+<a id="J-CONCISE-DOCS"></a>
+### J-CONCISE-DOCS: Lead with a One-Line Summary and Explicit Contracts (`should`)
+
+**Why:** Long narrative paragraphs bury the tensor shapes, shardings, and failure modes readers need.
+
+Start modules, public functions, and reference guides with a ~15-word summary, followed by explicit shape/dtype and `PartitionSpec` contracts, a minimal runnable example, and error/invariant conditions.

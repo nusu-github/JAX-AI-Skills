@@ -75,7 +75,7 @@ blob = exp.serialize(vjp_order=0)        # Full Exported FlatBuffers bundle
 ### 3.3 Python-Free Unary & Edge: XSE (NSE), Direct PJRT, LiteRT (`ML Drift`) & IREE
 
 - **XLA Serving Engine (XSE, `openxla/xla-serving`, Nov 2026; evolved from NSE)**: Pairs `xla-saved-model` / Orbax (**StableHLO** + **TensorStore**) with a Python-free C++ PJRT server (dynamic batching, warmup, AOT compile, `CompositeProcessor`).
-- **Direct PJRT C API (`pjrt_c_api.h`) in C++ / Rust / Go**: `dlopen` plugin -> `GetPjRtApi()` -> load AOT `executable.pjrt` (`PJRT_Executable_DeserializeAndLoad`) or compile StableHLO (`PJRT_Client_Compile`).
+- **Direct PJRT C API (`pjrt_c_api.h`) in C++ / Rust / Go**: `dlopen` plugin -> `GetPjRtApi()` -> load AOT `executable.pjrt` (`PJRT_Executable_DeserializeAndLoad`) or compile StableHLO (`PJRT_Client_Compile`). Keep domain logic in the exported StableHLO graph or a pure core crate/module and confine PJRT glue strictly to buffer marshaling and error handling (`J-FFI-BOUNDARY`); verify export round-trip parity (`J-INVARIANT-TESTS`).
 - **Edge & Cross-Backend**: Use **Qwix ODML (`OdmlQatProvider` -> `OdmlConversionProvider`) + `ai_edge_jax.convert`** -> **LiteRT / LiteRT-LM**, backed by **`ML Drift`** (`google-ai-edge/ml-drift`, Oct 2026 open-source cross-platform GPU engine replacing legacy TFLite GPU delegates across OpenGL ES/OpenCL/Metal/WebGPU, plus **Google AI Edge Portal** for scalable on-device LLM benchmarking), or **`iree-compile`** -> `.vmfb` + `iree-runtime` for Vulkan/Metal/RISC-V.
 
 ## 4. Post-Transformers-v5 Interop Quick-Starts
@@ -109,6 +109,7 @@ Verify converted PyTorch/Safetensors weights with golden-batch parity (`max_abs_
 - **Linear / Dense**: PyTorch `(out, in)` vs. Flax NNX `(in, out)` — **transpose `.T`**.
 - **Convolutions**: PyTorch `NCHW` `(C_out, C_in, kH, kW)` vs. JAX/Flax `NHWC` `(kH, kW, C_in, C_out)` — **transpose `(2, 3, 1, 0)`**.
 - **Attention, RoPE & Real-Time Streaming**: Check fused `qkv_proj`, GQA order, split-half vs. interleaved RoPE, and RMSNorm `+1` offset; for **batch=1 continuous video/world-model streaming**, use **Ulysses context parallelism**, **native BF16** (avoiding cross-chunk FP8 drift), and **persistent XLA compilation caching**.
+- **Boundary, Parity & Single Path (`J-FFI-BOUNDARY`, `J-INVARIANT-TESTS`, `J-SINGLE-PATH`)**: Confine Direct PJRT C API glue strictly to buffer/error marshaling, test `jax.export` round-trip parity against eager JAX, and delete redundant PyTorch wrappers once ported (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
 - **Retire Legacy Tooling**: Never deploy JetStream or `jax2tf -> TF Serving`, never call `FlaxAutoModel` under `transformers>=5.0`, and never use deprecated `jax.experimental.export`.
 
 ## 6. Deep-Dive Reference Guides

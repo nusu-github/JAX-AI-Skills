@@ -147,7 +147,9 @@ When bringing latency-sensitive PyTorch multimodal, audio, or continuous world-m
 
 1. **Fast TPU Bring-Up (`torchax` + Pallas Attention)**: Execute the PyTorch pipeline on TPU with `torchax` + `JittableModule`, dispatching attention ops to **Pallas Attention** (`tokamax.splash_attention` via `call_jax`).
 2. **Profile with XProf**: Capture an XProf trace on the live TPU slice to isolate exact host-to-device gaps, Python dispatch overhead, and unoptimized kernels instead of guessing.
-3. **Selective Pure JAX Port**: Rewrite *only* the latency-bottleneck components in pure JAX (Visko achieved a **5.8x audio speedup**, reaching **1.07x real-time playback at 18 fps** on a single TPU slice).
+3. **Selective Pure JAX Port (`J-JAX-SHAPED`, `J-SINGLE-PATH`)**: Rewrite *only* the latency-bottleneck components in pure JAX (Visko achieved a **5.8x audio speedup**, reaching **1.07x real-time playback at 18 fps** on a single TPU slice).
+   - **Separate Domain Math from PyTorch Mechanics (`J-JAX-SHAPED`)**: Never port imperative Python loops, hidden mutable state, dynamic branching, or per-step `.item()`/`print()` host syncs 1-to-1; rewrite with `jax.lax.scan` / `lax.fori_loop`, `lax.cond` / `jnp.where`, typed PyTree state + `jax.random.key`, and static shapes.
+   - **Retire Duplicate Wrapper Paths (`J-SINGLE-PATH`)**: Treat `torchax` (`call_jax` / `call_torch`) as a staged seam, not a permanent dual codebase—delete the redundant PyTorch wrapper once a module is verified in pure JAX (see [jax-engineering-principles.md](../../jax-advisor/references/jax-engineering-principles.md)).
 
 ### 6.2 Batch-Size-1 Continuous Video & World-Model Rules
 

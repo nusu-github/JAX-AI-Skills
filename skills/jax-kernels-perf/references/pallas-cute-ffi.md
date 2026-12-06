@@ -39,6 +39,7 @@ def add_pipeline_body(step, x_vmem, y_vmem, out_vmem):
 
 @jax.jit
 def pallas_add(x: jax.Array, y: jax.Array) -> jax.Array:
+  # 128x128 matches TPU MXU lane geometry and fits double-buffered VMEM; smaller wastes MXU, larger risks VMEM OOM (J-DOCUMENTED-MAGIC).
   bm, bn = 128, 128
   grid = (x.shape[0] // bm, x.shape[1] // bn)
   spec = pl.BlockSpec((bm, bn), lambda i, j: (i, j))
@@ -60,6 +61,8 @@ def pallas_add(x: jax.Array, y: jax.Array) -> jax.Array:
       mesh=pltpu.TensorCoreMesh(axis_name="core"),
   )(x, y)
 ```
+
+> **Document Hardware-Coupled Constants (`J-DOCUMENTED-MAGIC`)**: Every Pallas `block_shape` / VMEM tile size, `XLA_FLAGS` override (e.g., `--xla_gpu_enable_command_buffer`), and quantization epsilon/scale must carry a brief comment explaining *why* the value matches hardware/numerical limits and *what breaks* (VMEM spill, alignment trap, or underflow) if changed (see [jax-engineering-principles.md](../../jax-advisor/references/jax-engineering-principles.md)).
 
 ### 2.2 TPU SparseCore Programming (`jax.pallas.tpu_sc`)
 
@@ -204,6 +207,8 @@ exported = jax.export.export(jax.jit(sharded_fused_bias_relu))(
 
 Always use typed **`jax.ffi`** (`api_version=1`, default) instead of legacy XLA custom calls (`register_custom_call_target` / `api_version=0`).
 
+> **FFI Boundary Discipline (`J-FFI-BOUNDARY`)**: Keep domain, algorithmic, and numerical logic inside JAX or the core C++/CUDA kernel library—`jax.ffi` handlers must **only** validate buffer descriptors/dtypes, bind streams/attributes, invoke the core routine, and translate errors into `ffi::Error`.
+
 ### 4.1 C++ / CUDA Handler (`xla/ffi/api/ffi.h`)
 
 Headers ship with `jaxlib` (`jaxlib/include/xla/ffi/api/`). Bind CUDA streams via `.Ctx<ffi::PlatformStream<cudaStream_t>>()` and buffers via `ffi::Buffer<dtype>` (or `ffi::AnyBuffer` for multi-dtype dispatch):
@@ -217,7 +222,10 @@ namespace ffi = xla::ffi;
 ffi::Error MyKernelImpl(cudaStream_t stream, float eps,
                         ffi::Buffer<ffi::F32> x,
                         ffi::ResultBuffer<ffi::F32> y) {
-  // Launch CUDA kernel on `stream` using x.typed_data() and y->typed_data()
+  if (x.dimensions() != y->dimensions()) {
+    return ffi::Error::InvalidArgument("Input and output buffer shapes must match.");
+  }
+  // Delegate math to pure CUDA library on `stream` using x.typed_data(), y->typed_data(), and eps
   return ffi::Error::Success();
 }
 
@@ -248,6 +256,7 @@ class MyKernelOp(HiPrim):
   def __init__(self, aval, eps: float):
     self.in_avals = (aval,)
     self.out_aval = aval
+    # 1e-6 floor prevents FP32 normalization division underflow without masking small gradients (J-DOCUMENTED-MAGIC)
     self.params = dict(eps=np.float32(eps))  # Static C scalar via NumPy, not jnp
     super().__init__()
 

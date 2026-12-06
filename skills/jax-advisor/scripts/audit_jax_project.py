@@ -55,8 +55,8 @@ RULE_RECOMMENDATIONS = {
     ),
     "DEPS-002": (
         "Package is deprecated/EOL in 2026. Replace jaxopt -> optax or optimistix; "
-        "jetstream -> vllm-jax or sglang-jax; trax/objax/elegy -> flax.nnx, equinox, "
-        "or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx."
+        "jetstream -> vllm-jax, sglang-jax, or llm-d 1.0; trax/objax/elegy -> flax.nnx, "
+        "equinox, or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx."
     ),
     "DEPS-003": (
         "dm-haiku / haiku is in maintenance mode. Use Flax NNX (flax.nnx) or "
@@ -65,7 +65,7 @@ RULE_RECOMMENDATIONS = {
     "API-001": (
         "Hugging Face transformers v5 (Dec 2025) removed all Flax* classes. "
         "Load Safetensors directly with Orbax v1 CheckpointLayout, or use MaxText, "
-        "Bonsai, EasyDeL, torchax, or Keras 3."
+        "Bonsai, EasyDeL, TorchTPU, torchax, or Keras 3."
     ),
     "API-002": (
         "jax.experimental.host_callback has been removed. Migrate to "
@@ -90,8 +90,9 @@ RULE_RECOMMENDATIONS = {
     ),
     "API-007": (
         "jax2tf -> TF Serving is a legacy serving path (TensorFlow 2.21 entered "
-        "maintenance mode in March 2026). Prefer Orbax Serialization + Neptune "
-        "Serving Engine (NSE) for servers, or Qwix ODML + LiteRT for edge."
+        "maintenance mode in March 2026). Prefer XLA Serving Engine (XSE, "
+        "openxla/xla-serving; formerly NSE) + Orbax Serialization or Direct PJRT C API "
+        "for servers, and Qwix ODML + LiteRT (ML Drift) or StableHLO -> IREE for edge."
     ),
     "API-008": (
         "flax.linen is in maintenance mode. Prefer Flax NNX (flax.nnx) for new code "
@@ -108,6 +109,23 @@ RULE_RECOMMENDATIONS = {
     "API-011": (
         "jax.experimental.export is deprecated. Migrate to top-level jax.export "
         "for portable StableHLO bytecode serialization (calling convention v10)."
+    ),
+    "IDIOM-001": (
+        "Host sync or print() directly inside a @jit-decorated function stalls async "
+        "device dispatch or executes only at trace time (J-ASYNC-HOTPATH, J-JAX-SHAPED). "
+        "Use jax.debug.callback for device telemetry or move .item(), "
+        "block_until_ready(), and host logging outside @jit."
+    ),
+    "IDIOM-002": (
+        "Imperative host RNG (random / numpy.random) called directly inside a "
+        "@jit-decorated function freezes trace-time constants on first trace and ignores "
+        "step seeds (J-JAX-SHAPED). Pass an explicit jax.random.key and split with "
+        "jax.random.split."
+    ),
+    "IDIOM-003": (
+        "@jaxtyped is placed above @jit, triggering runtime shape checks on every call "
+        "(J-STRONG-TYPES). Place @jax.jit outermost above @jaxtyped so shape checks "
+        "execute once at trace time with zero runtime overhead."
     ),
 }
 
@@ -131,6 +149,11 @@ MODERN_DEPENDENCY_PACKAGES = {
     "optimistix": "optimistix",
     "lineax": "lineax",
     "jaxtyping": "jaxtyping",
+    "chex": "chex",
+    "torchax": "torchax",
+    "tpu-sync": "tpu_sync",
+    "tpu-sync-jax": "tpu_sync",
+    "tpu-sync-torch": "tpu_sync",
 }
 
 
@@ -516,6 +539,20 @@ def _check_canonical_symbol(
         modern_signals.add("jax.debug.callback")
     elif symbol == "jax.sharding.NamedSharding":
         modern_signals.add("NamedSharding")
+    elif symbol in {"jax.make_mesh", "jax.sharding.make_mesh"}:
+        modern_signals.add("jax.make_mesh")
+    elif symbol in {"jax.sharding.AxisType.Explicit", "jax.AxisType.Explicit"}:
+        modern_signals.add("AxisType.Explicit")
+    elif symbol == "jaxtyping" or symbol.startswith("jaxtyping."):
+        modern_signals.add("jaxtyping")
+    elif symbol == "chex" or symbol.startswith("chex."):
+        modern_signals.add("chex")
+    elif symbol == "torchax" or symbol.startswith("torchax."):
+        modern_signals.add("torchax")
+    elif symbol in {"tpu_sync", "tpu_sync_jax", "tpu_sync_torch"} or symbol.startswith(
+        ("tpu_sync.", "tpu_sync_jax.", "tpu_sync_torch.")
+    ):
+        modern_signals.add("tpu_sync")
     elif symbol == "tunix" or symbol.startswith("tunix."):
         modern_signals.add("tunix")
     elif symbol == "cutlass.jax" or symbol.startswith("cutlass.jax."):
@@ -699,6 +736,201 @@ def _is_legacy_partitioner_flag_string(value: str) -> bool:
     return False
 
 
+JIT_DECORATOR_SYMBOLS = frozenset(
+    {"jax.jit", "flax.nnx.jit", "equinox.filter_jit"}
+)
+
+
+def _is_jit_target(node: ast.AST, aliases: dict[str, str]) -> bool:
+    """Return True if node refers to jax.jit, flax.nnx.jit, or equinox.filter_jit."""
+    resolved = _resolve_attr_chain(node, aliases)
+    if resolved is not None:
+        return resolved in JIT_DECORATOR_SYMBOLS
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        root = node.value.id
+        if root not in aliases:
+            return (root, node.attr) in {
+                ("jax", "jit"),
+                ("nnx", "jit"),
+                ("eqx", "filter_jit"),
+            }
+    return False
+
+
+def _is_partial_call(node: ast.Call, aliases: dict[str, str]) -> bool:
+    """Return True if node is a call to functools.partial."""
+    resolved = _resolve_attr_chain(node.func, aliases)
+    if resolved is not None:
+        return resolved == "functools.partial"
+    return isinstance(node.func, ast.Name) and node.func.id == "partial"
+
+
+def _is_jit_decorator(dec: ast.AST, aliases: dict[str, str]) -> bool:
+    """Return True for @jax.jit, @nnx.jit, @eqx.filter_jit, or partial(jit, ...)."""
+    if _is_jit_target(dec, aliases):
+        return True
+    if isinstance(dec, ast.Call):
+        if _is_jit_target(dec.func, aliases):
+            return True
+        if _is_partial_call(dec, aliases) and dec.args:
+            return _is_jit_target(dec.args[0], aliases)
+    return False
+
+
+def _is_jaxtyped_decorator(dec: ast.AST, aliases: dict[str, str]) -> bool:
+    """Return True for @jaxtyped or @jaxtyping.jaxtyped."""
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    resolved = _resolve_attr_chain(target, aliases)
+    if resolved is not None:
+        return resolved == "jaxtyping.jaxtyped"
+    if isinstance(target, ast.Name) and target.id == "jaxtyped":
+        return True
+    if (
+        isinstance(target, ast.Attribute)
+        and target.attr == "jaxtyped"
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "jaxtyping"
+    ):
+        return True
+    return False
+
+
+def _iter_jit_scope_nodes(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> Iterable[ast.AST]:
+    """Yield AST nodes in func_node.body, stopping before nested def/async def/lambda."""
+    stack: list[ast.AST] = list(reversed(func_node.body))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        yield cur
+        for child in reversed(list(ast.iter_child_nodes(cur))):
+            if not isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+            ):
+                stack.append(child)
+
+
+def _check_jit_idioms(
+    tree: ast.AST,
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Check IDIOM-001..003 on @jit-decorated functions."""
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        jit_indices = [
+            idx
+            for idx, dec in enumerate(node.decorator_list)
+            if _is_jit_decorator(dec, aliases)
+        ]
+        if not jit_indices:
+            continue
+
+        # IDIOM-003: @jaxtyped placed above @jit in decorator_list
+        jaxtyped_indices = [
+            idx
+            for idx, dec in enumerate(node.decorator_list)
+            if _is_jaxtyped_decorator(dec, aliases)
+        ]
+        if jaxtyped_indices:
+            first_jt = jaxtyped_indices[0]
+            later_jits = [idx for idx in jit_indices if idx > first_jt]
+            if later_jits:
+                jt_dec = node.decorator_list[first_jt]
+                jit_dec = node.decorator_list[later_jits[0]]
+                jt_src = ast.unparse(jt_dec) if hasattr(ast, "unparse") else "jaxtyped"
+                jit_src = ast.unparse(jit_dec) if hasattr(ast, "unparse") else "jit"
+                match_text = f"@{jt_src} above @{jit_src}"
+                if len(match_text) > 120:
+                    match_text = match_text[:117] + "..."
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-003",
+                        severity="info",
+                        file=rel_file,
+                        line=jt_dec.lineno,
+                        match=match_text,
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-003"],
+                    )
+                )
+
+        param_names: set[str] = {
+            arg.arg
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+            )
+        }
+        if node.args.vararg:
+            param_names.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            param_names.add(node.args.kwarg.arg)
+        local_aliases = (
+            {k: v for k, v in aliases.items() if k not in param_names}
+            if param_names
+            else aliases
+        )
+
+        for inner in _iter_jit_scope_nodes(node):
+            if not isinstance(inner, ast.Call):
+                continue
+            call_src = ast.unparse(inner) if hasattr(ast, "unparse") else ""
+            if len(call_src) > 120:
+                call_src = call_src[:117] + "..."
+
+            # IDIOM-001: host sync or print() directly inside @jit
+            is_print_call = (
+                isinstance(inner.func, ast.Name)
+                and inner.func.id == "print"
+                and (
+                    "print" not in local_aliases
+                    or local_aliases["print"] == "builtins.print"
+                )
+            )
+            is_item_call = (
+                isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "item"
+            )
+            resolved_call = _resolve_attr_chain(inner.func, local_aliases)
+            is_block_call = (
+                isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "block_until_ready"
+            ) or resolved_call == "jax.block_until_ready"
+            if is_print_call or is_item_call or is_block_call:
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-001",
+                        severity="warning",
+                        file=rel_file,
+                        line=inner.lineno,
+                        match=call_src or "host sync/print inside @jit",
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-001"],
+                    )
+                )
+                continue
+
+            # IDIOM-002: imperative host RNG (random.* or numpy.random.*) inside @jit
+            if resolved_call and (
+                resolved_call.startswith("random.")
+                or resolved_call.startswith("numpy.random.")
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-002",
+                        severity="warning",
+                        file=rel_file,
+                        line=inner.lineno,
+                        match=call_src or resolved_call,
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-002"],
+                    )
+                )
+
+
 def audit_python_file(
     path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
 ) -> None:
@@ -869,6 +1101,8 @@ def audit_python_file(
                         recommendation=RULE_RECOMMENDATIONS["API-006"],
                     )
                 )
+
+    _check_jit_idioms(tree, aliases, rel_file, findings)
 
 
 def audit_config_flags(

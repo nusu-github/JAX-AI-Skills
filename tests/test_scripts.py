@@ -6,6 +6,9 @@ Uses Python 3.10+ standard library unittest only and runs completely offline.
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -13,13 +16,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from types import ModuleType
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALIDATE_SCRIPT = REPO_ROOT / "scripts" / "validate_plugin.py"
 AUDIT_SCRIPT = REPO_ROOT / "skills" / "jax-advisor" / "scripts" / "audit_jax_project.py"
 FETCH_SCRIPT = REPO_ROOT / "skills" / "jax-advisor" / "scripts" / "fetch_jax_docs.py"
+DOC_FRESHNESS_MD = (
+    REPO_ROOT / "skills" / "jax-advisor" / "references" / "doc-freshness-sources.md"
+)
 TEST_FILE = Path(__file__).resolve()
 
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
@@ -27,12 +36,30 @@ CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
 
 def run_cli(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run a CLI script as a subprocess and capture stdout/stderr."""
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     return subprocess.run(
         [sys.executable, str(script), *args],
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
+
+
+def load_fetch_jax_docs_module() -> ModuleType:
+    """Import fetch_jax_docs.py without emitting __pycache__ bytecode."""
+    prev_flag = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("fetch_jax_docs", FETCH_SCRIPT)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load module spec from {FETCH_SCRIPT}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = prev_flag
 
 
 def create_minimal_valid_plugin(root: Path) -> Path:
@@ -159,6 +186,23 @@ class TestScriptMetadata(unittest.TestCase):
             CJK_RE.search(test_content), "Unexpected CJK characters in test_scripts.py"
         )
 
+    def test_repository_markdown_and_scripts_english_only(self) -> None:
+        checked = 0
+        for root, dirnames, filenames in os.walk(REPO_ROOT):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            for fname in sorted(filenames):
+                fpath = Path(root) / fname
+                if fpath.suffix.lower() not in {".md", ".py", ".json"}:
+                    continue
+                checked += 1
+                rel = fpath.relative_to(REPO_ROOT).as_posix()
+                text = fpath.read_text(encoding="utf-8")
+                self.assertIsNone(
+                    CJK_RE.search(text),
+                    f"Unexpected CJK characters in {rel}",
+                )
+        self.assertGreater(checked, 0)
+
 
 class TestValidatePlugin(unittest.TestCase):
     def test_help_flag(self) -> None:
@@ -166,6 +210,14 @@ class TestValidatePlugin(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("--strict", res.stdout)
         self.assertIn("--json", res.stdout)
+
+    def test_real_repository_passes_strict_validation(self) -> None:
+        res = run_cli(VALIDATE_SCRIPT, "--strict", "--json", str(REPO_ROOT))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["valid"])
+        self.assertEqual(data["summary"]["error"], 0)
+        self.assertEqual(data["summary"]["warning"], 0)
 
     def test_minimal_valid_fixture_passes_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -411,6 +463,16 @@ class TestAuditJaxProject(unittest.TestCase):
                 expected_rules.issubset(found_rules),
                 f"Missing rules: {sorted(expected_rules - found_rules)}",
             )
+            by_rule = {
+                item["rule_id"]: item["recommendation"] for item in data["findings"]
+            }
+            self.assertIn("llm-d 1.0", by_rule["DEPS-002"])
+            self.assertIn("TorchTPU", by_rule["API-001"])
+            self.assertIn("XLA Serving Engine (XSE", by_rule["API-007"])
+            self.assertIn("Direct PJRT C API", by_rule["API-007"])
+            self.assertIn("ML Drift", by_rule["API-007"])
+            self.assertIn("IREE", by_rule["API-007"])
+            self.assertNotIn("Neptune Serving Engine", by_rule["API-007"])
             self.assertFalse(
                 any(".venv" in item["file"] for item in data["findings"]),
                 "Ignored .venv directory was scanned",
@@ -454,20 +516,29 @@ class TestAuditJaxProject(unittest.TestCase):
                 "import jax\n"
                 "import jax.numpy as jnp\n"
                 "from jax import export\n"
-                "from jax.sharding import Mesh, NamedSharding, PartitionSpec as P\n"
+                "from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P\n"
                 "from flax import nnx\n"
                 "import optax\n"
                 "import orbax.checkpoint.v1 as ocp\n"
-                "import grain.python as grain\n\n"
+                "import grain.python as grain\n"
+                "import chex\n"
+                "import torchax\n"
+                "import tpu_sync_jax\n"
+                "from jaxtyping import Array, Float, jaxtyped\n\n"
                 "class MLP(nnx.Module):\n"
                 "    def __init__(self, rngs: nnx.Rngs):\n"
                 "        self.linear = nnx.Linear(8, 8, rngs=rngs)\n\n"
+                "@jax.jit\n"
+                "@jaxtyped\n"
+                "def forward(x: Float[Array, 'b d']) -> Float[Array, 'b d']:\n"
+                "    return x\n\n"
                 "def run_modern() -> None:\n"
+                "    mesh = jax.make_mesh((2,), ('dp',), axis_types=(AxisType.Explicit,))\n"
                 "    key = jax.random.key(42)\n"
                 "    ref = jax.new_ref(jnp.zeros((4,)))\n"
                 "    jax.debug.callback(lambda v: None, ref[...])\n"
-                "    _ = (jax.jit, jax.shard_map, jax.pallas, jax.ffi, export, key)\n"
-                "    _ = (Mesh, NamedSharding, P, optax, ocp, grain)\n",
+                "    _ = (jax.jit, jax.shard_map, jax.pallas, jax.ffi, export, key, mesh)\n"
+                "    _ = (Mesh, NamedSharding, P, optax, ocp, grain, chex, torchax, tpu_sync_jax)\n",
                 encoding="utf-8",
             )
 
@@ -493,8 +564,143 @@ class TestAuditJaxProject(unittest.TestCase):
                 "jax.debug.callback",
                 "NamedSharding",
                 "qwix",
+                "jax.make_mesh",
+                "AxisType.Explicit",
+                "jaxtyping",
+                "chex",
+                "torchax",
+                "tpu_sync",
             ):
                 self.assertIn(signal, data["modern_signals"])
+
+            # Also verify dependency-file detection for chex, torchax, and tpu-sync
+            deps_only = Path(tmp) / "deps_only"
+            deps_only.mkdir()
+            (deps_only / "requirements.txt").write_text(
+                "chex>=0.1.90\ntorchax>=0.0.10\ntpu-sync-jax>=0.1.0\n",
+                encoding="utf-8",
+            )
+            deps_res = run_cli(AUDIT_SCRIPT, str(deps_only), "--json")
+            self.assertEqual(deps_res.returncode, 0, deps_res.stderr)
+            deps_data = json.loads(deps_res.stdout)
+            self.assertEqual(deps_data["findings"], [])
+            for signal in ("chex", "torchax", "tpu_sync"):
+                self.assertIn(signal, deps_data["modern_signals"])
+
+    def test_idiom_rules_positive_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_py = Path(tmp) / "idiom_bad.py"
+            bad_py.write_text(
+                "from functools import partial\n"
+                "import random\n"
+                "import numpy as np\n"
+                "import jax\n"
+                "from flax import nnx\n"
+                "import equinox as eqx\n"
+                "import jaxtyping\n"
+                "from jaxtyping import jaxtyped\n"
+                "from beartype import beartype\n\n"
+                "@jax.jit\n"
+                "def bad_sync_and_rng(x):\n"
+                "    print(x)\n"
+                "    val = x.item()\n"
+                "    jax.block_until_ready(x)\n"
+                "    y = x.block_until_ready()\n"
+                "    noise = np.random.normal(size=(2,))\n"
+                "    r = random.random()\n"
+                "    return y + val + noise + r\n\n"
+                "@nnx.jit(donate_argnums=(0,))\n"
+                "def bad_nnx_sync(y):\n"
+                "    return y.item()\n\n"
+                "@eqx.filter_jit\n"
+                "def bad_eqx_sync(z):\n"
+                "    return z.block_until_ready()\n\n"
+                "@jaxtyped(typechecker=beartype)\n"
+                "@jax.jit\n"
+                "def bad_decorator_order(x):\n"
+                "    return x\n\n"
+                "@jaxtyping.jaxtyped(typechecker=beartype)\n"
+                "@partial(jax.jit, static_argnums=(1,))\n"
+                "def bad_partial_order(x, n):\n"
+                "    print(n)\n"
+                "    return x\n",
+                encoding="utf-8",
+            )
+            res = run_cli(AUDIT_SCRIPT, str(bad_py), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            by_line = {(f["rule_id"], f["line"]): f for f in data["findings"]}
+            expected = {
+                ("IDIOM-001", 13): "warning",  # print(x)
+                ("IDIOM-001", 14): "warning",  # x.item()
+                ("IDIOM-001", 15): "warning",  # jax.block_until_ready(x)
+                ("IDIOM-001", 16): "warning",  # x.block_until_ready()
+                ("IDIOM-002", 17): "warning",  # np.random.normal(...)
+                ("IDIOM-002", 18): "warning",  # random.random()
+                ("IDIOM-001", 23): "warning",  # @nnx.jit y.item()
+                ("IDIOM-001", 27): "warning",  # @eqx.filter_jit z.block_until_ready()
+                ("IDIOM-003", 29): "info",     # @jaxtyped above @jax.jit
+                ("IDIOM-003", 34): "info",     # @jaxtyping.jaxtyped above @partial(jax.jit, ...)
+                ("IDIOM-001", 37): "warning",  # print(n) inside @partial(jax.jit, ...)
+            }
+            self.assertEqual(set(by_line.keys()), set(expected.keys()), data["findings"])
+            for key, sev in expected.items():
+                self.assertEqual(by_line[key]["severity"], sev)
+            self.assertIn("J-ASYNC-HOTPATH", by_line[("IDIOM-001", 13)]["recommendation"])
+            self.assertIn("J-JAX-SHAPED", by_line[("IDIOM-001", 13)]["recommendation"])
+            self.assertIn("J-JAX-SHAPED", by_line[("IDIOM-002", 17)]["recommendation"])
+            self.assertIn("J-STRONG-TYPES", by_line[("IDIOM-003", 29)]["recommendation"])
+
+    def test_idiom_rules_negative_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "idiom_good.py").write_text(
+                "from functools import partial\n"
+                "import random\n"
+                "import numpy as np\n"
+                "import jax\n"
+                "from jaxtyping import Array, Float, jaxtyped\n"
+                "from beartype import beartype\n\n"
+                "@jax.jit\n"
+                "@jaxtyped(typechecker=beartype)\n"
+                "def good_step(key: jax.Array, x: Float[Array, 'n']) -> jax.Array:\n"
+                "    jax.debug.callback(lambda v: print(v), x)\n"
+                "    jax.debug.print('x={}', x)\n"
+                "    def _nested_cb(v):\n"
+                "        print(v)\n"
+                "        return v.item()\n"
+                "    jax.debug.callback(_nested_cb, x)\n"
+                "    return x + jax.random.normal(key, x.shape)\n\n"
+                "@partial(jax.jit, static_argnums=(1,))\n"
+                "@jaxtyped(typechecker=beartype)\n"
+                "def good_partial(x: Float[Array, 'n'], scale: float) -> Float[Array, 'n']:\n"
+                "    return x * scale\n\n"
+                "@jax.jit\n"
+                "def shadowed_param(x, random):\n"
+                "    return x + random.normal(x)\n\n"
+                "def host_caller(key: jax.Array) -> None:\n"
+                "    arr = np.random.normal(size=(4,))\n"
+                "    _ = random.random()\n"
+                "    out = good_step(key, jax.numpy.asarray(arr))\n"
+                "    out.block_until_ready()\n"
+                "    print(out[0].item())\n",
+                encoding="utf-8",
+            )
+            (repo / "jax_random_alias.py").write_text(
+                "import jax\n"
+                "from jax import random\n\n"
+                "@jax.jit\n"
+                "def sample_with_jax_random(key: jax.Array, x: jax.Array) -> jax.Array:\n"
+                "    return x + random.normal(key, x.shape)\n",
+                encoding="utf-8",
+            )
+
+            res = run_cli(AUDIT_SCRIPT, str(repo), "--json", "--fail-on", "warning")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["summary"], {"error": 0, "warning": 0, "info": 0})
+            self.assertEqual(data["findings"], [])
 
     def test_syntax_error_and_single_file_handled_gracefully(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -508,6 +714,23 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertEqual(data["findings"][0]["rule_id"], "PARSE-001")
 
 
+def _make_mock_http_response(
+    body: bytes, content_type: str = "application/json", charset: str = "utf-8"
+) -> mock.MagicMock:
+    """Create a context-manager mock compatible with urllib.request.urlopen."""
+    headers = mock.MagicMock()
+    headers.get_content_charset.return_value = charset
+    headers.get.side_effect = lambda key, default="": (
+        content_type if key.lower() == "content-type" else default
+    )
+    resp = mock.MagicMock()
+    resp.headers = headers
+    resp.read.return_value = body
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
 class TestFetchJaxDocs(unittest.TestCase):
     def test_help_flag(self) -> None:
         res = run_cli(FETCH_SCRIPT, "--help")
@@ -518,87 +741,219 @@ class TestFetchJaxDocs(unittest.TestCase):
         self.assertIn("--pypi", res.stdout)
         self.assertIn("--dry-run", res.stdout)
 
-    def test_list_and_list_json(self) -> None:
+    def test_catalog_invariants_and_all_dry_runs(self) -> None:
         res_text = run_cli(FETCH_SCRIPT, "--list")
         self.assertEqual(res_text.returncode, 0, res_text.stderr)
-        self.assertIn("nvidia-jax-toolbox", res_text.stdout)
-        self.assertIn("cloud-tpu-jax-ai-stack", res_text.stdout)
-        self.assertIn("stablehlo-docs", res_text.stdout)
-        self.assertIn("tpu-sync-readme", res_text.stdout)
-        self.assertIn("ml-drift-readme", res_text.stdout)
-        self.assertIn("llm-d-readme", res_text.stdout)
 
         res_json = run_cli(FETCH_SCRIPT, "--list", "--json")
         self.assertEqual(res_json.returncode, 0, res_json.stderr)
         catalog = json.loads(res_json.stdout)
         self.assertEqual(
-            set(catalog["sources"].keys()),
+            set(catalog.keys()), {"sources", "changelogs", "pypi_template"}
+        )
+
+        sources = catalog["sources"]
+        changelogs = catalog["changelogs"]
+        self.assertGreater(len(sources), 0)
+        self.assertGreater(len(changelogs), 0)
+
+        seen_source_urls: set[str] = set()
+        for key, entry in sources.items():
+            self.assertEqual(entry.get("key"), key)
+            self.assertTrue(entry.get("category", "").strip(), f"Empty category: {key}")
+            self.assertTrue(
+                entry.get("description", "").strip(), f"Empty description: {key}"
+            )
+            url = entry.get("url", "")
+            self.assertTrue(url.startswith("https://"), f"Non-HTTPS URL for {key}: {url}")
+            self.assertNotIn(url, seen_source_urls, f"Duplicate source URL: {url}")
+            seen_source_urls.add(url)
+            self.assertIn(key, res_text.stdout)
+
+            dry = run_cli(FETCH_SCRIPT, "--source", key, "--dry-run")
+            self.assertEqual(dry.returncode, 0, f"{key}: {dry.stderr}")
+            self.assertIn(url, dry.stdout)
+
+        for key, entry in changelogs.items():
+            self.assertEqual(entry.get("key"), key)
+            self.assertTrue(entry.get("repo", "").strip(), f"Empty repo: {key}")
+            self.assertTrue(
+                entry.get("description", "").strip(), f"Empty description: {key}"
+            )
+            url = entry.get("url", "")
+            self.assertTrue(url.startswith("https://"), f"Non-HTTPS URL for {key}: {url}")
+            for fb in entry.get("fallback_urls", []):
+                self.assertTrue(
+                    fb.startswith("https://"), f"Non-HTTPS fallback URL for {key}: {fb}"
+                )
+            self.assertIn(key, res_text.stdout)
+
+            dry = run_cli(FETCH_SCRIPT, "--changelog", key, "--dry-run")
+            self.assertEqual(dry.returncode, 0, f"{key}: {dry.stderr}")
+            self.assertIn(url, dry.stdout)
+
+        pypi_dry = run_cli(FETCH_SCRIPT, "--pypi", "jax", "--dry-run")
+        self.assertEqual(pypi_dry.returncode, 0, pypi_dry.stderr)
+        self.assertIn("https://pypi.org/pypi/jax/json", pypi_dry.stdout)
+
+        frozen_dry = run_cli(FETCH_SCRIPT, "--pypi", "jax-ai-stack", "--dry-run")
+        self.assertEqual(frozen_dry.returncode, 0, frozen_dry.stderr)
+        self.assertIn("WARNING:", frozen_dry.stdout)
+
+    def test_doc_freshness_cross_reference_contract(self) -> None:
+        mod = load_fetch_jax_docs_module()
+        doc_text = DOC_FRESHNESS_MD.read_text(encoding="utf-8")
+        for key in mod.DOCS_SOURCES:
+            self.assertIn(
+                key,
+                doc_text,
+                f"DOCS_SOURCES key '{key}' missing from {DOC_FRESHNESS_MD.name}",
+            )
+        for key in mod.CHANGELOG_SOURCES:
+            self.assertIn(
+                key,
+                doc_text,
+                f"CHANGELOG_SOURCES key '{key}' missing from {DOC_FRESHNESS_MD.name}",
+            )
+
+    def test_html_stripping_and_markdown_passthrough(self) -> None:
+        mod = load_fetch_jax_docs_module()
+        sample_html = (
+            "<!doctype html><html><head>"
+            "<style>.hidden { display: none; }</style>"
+            "<script>window.__secret = 'drop_me';</script>"
+            "</head><body>"
+            "<h1>JAX 2026 Guide</h1>"
+            "<p>Use <code>jax.jit</code> and Shardy.</p>"
+            "<noscript>enable javascript</noscript>"
+            "</body></html>"
+        )
+        cleaned = mod._maybe_clean_html("text/html; charset=utf-8", sample_html)
+        self.assertIn("JAX 2026 Guide", cleaned)
+        self.assertIn("Use jax.jit and Shardy.", cleaned)
+        self.assertNotIn("drop_me", cleaned)
+        self.assertNotIn("display: none", cleaned)
+        self.assertNotIn("enable javascript", cleaned)
+        self.assertNotIn("<h1>", cleaned)
+
+        markdown = "# Title\n\nPlain markdown body.\n"
+        self.assertEqual(mod._maybe_clean_html("text/markdown", markdown), markdown)
+
+    def test_truncate_text_behavior(self) -> None:
+        mod = load_fetch_jax_docs_module()
+        short_text = "Short JAX reference note."
+        self.assertEqual(mod._truncate_text(short_text, 100), short_text)
+
+        long_text = "A" * 120
+        self.assertEqual(mod._truncate_text(long_text, 0), long_text)
+
+        truncated = mod._truncate_text(long_text, 50)
+        self.assertTrue(truncated.startswith("A" * 50))
+        self.assertIn("[Truncated at 50 chars; total 120 chars]", truncated)
+
+    def test_handle_pypi_mocked_http_and_deprecation_warning(self) -> None:
+        mod = load_fetch_jax_docs_module()
+
+        frozen_payload = json.dumps(
             {
-                "nvidia-jax-toolbox",
-                "cloud-tpu-jax-ai-stack",
-                "cloud-tpu-overview",
-                "shardy-docs",
-                "stablehlo-docs",
-                "stablehlo-readme",
-                "xla-serving-readme",
-                "litert-readme",
-                "ml-drift-readme",
-                "maxtext-agents",
-                "jax-tpu-embedding-agents",
-                "tokamax-readme",
-                "tpu-sync-readme",
-                "llm-d-readme",
-                "vllm-jax-readme",
-                "sglang-jax-readme",
-                "bonsai-readme",
-            },
-        )
-        self.assertEqual(
-            set(catalog["changelogs"].keys()),
-            {"jax", "flax", "optax", "orbax", "grain", "qwix", "tunix", "equinox"},
-        )
+                "info": {
+                    "name": "jax-ai-stack",
+                    "version": "2025.10.28",
+                    "summary": "Frozen JAX AI metapackage",
+                    "requires_python": ">=3.11",
+                    "home_page": "https://github.com/jax-ml/jax-ai-stack",
+                },
+                "releases": {
+                    "2025.10.28": [
+                        {"upload_time_iso_8601": "2025-10-28T12:34:56Z"}
+                    ]
+                },
+            }
+        ).encode("utf-8")
 
-    def test_dry_run_modes(self) -> None:
-        res_src = run_cli(
-            FETCH_SCRIPT, "--source", "nvidia-jax-toolbox", "--dry-run"
-        )
-        self.assertEqual(res_src.returncode, 0, res_src.stderr)
-        self.assertIn("https://docs.nvidia.com/jax-toolbox/dev/llms.txt", res_src.stdout)
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_make_mock_http_response(frozen_payload),
+        ) as mock_urlopen:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.handle_pypi("jax-ai-stack", dry_run=False, timeout=5.0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_urlopen.call_count, 1)
+            req = mock_urlopen.call_args[0][0]
+            self.assertEqual(req.full_url, "https://pypi.org/pypi/jax-ai-stack/json")
+            out = buf.getvalue()
+            self.assertIn("Latest version: 2025.10.28", out)
+            self.assertIn("Uploaded: 2025-10-28T12:34:56Z", out)
+            self.assertIn("WARNING:", out)
+            self.assertIn("frozen", out.lower())
 
-        res_tpu_sync = run_cli(
-            FETCH_SCRIPT, "--source", "tpu-sync-readme", "--dry-run"
-        )
-        self.assertEqual(res_tpu_sync.returncode, 0, res_tpu_sync.stderr)
-        self.assertIn(
-            "https://raw.githubusercontent.com/google/tpu-sync/main/README.md",
-            res_tpu_sync.stdout,
-        )
+        modern_payload = json.dumps(
+            {
+                "info": {
+                    "name": "jax",
+                    "version": "0.12.1",
+                    "summary": "Differentiate, compile, and transform Numpy code.",
+                    "requires_python": ">=3.11",
+                    "home_page": "https://github.com/jax-ml/jax",
+                },
+                "releases": {
+                    "0.12.1": [{"upload_time_iso_8601": "2026-11-10T08:00:00Z"}]
+                },
+            }
+        ).encode("utf-8")
 
-        res_ml_drift = run_cli(
-            FETCH_SCRIPT, "--source", "ml-drift-readme", "--dry-run"
-        )
-        self.assertEqual(res_ml_drift.returncode, 0, res_ml_drift.stderr)
-        self.assertIn(
-            "https://raw.githubusercontent.com/google-ai-edge/ml-drift/main/README.md",
-            res_ml_drift.stdout,
-        )
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_make_mock_http_response(modern_payload),
+        ) as mock_urlopen:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.handle_pypi("jax", dry_run=False, timeout=5.0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_urlopen.call_count, 1)
+            out = buf.getvalue()
+            self.assertIn("Latest version: 0.12.1", out)
+            self.assertIn("Uploaded: 2026-11-10T08:00:00Z", out)
+            self.assertNotIn("WARNING:", out)
 
-        res_llmd = run_cli(
-            FETCH_SCRIPT, "--source", "llm-d-readme", "--dry-run"
+    def test_handle_source_and_changelog_mocked_http(self) -> None:
+        mod = load_fetch_jax_docs_module()
+        html_bytes = (
+            b"<html><script>bad()</script><body><h2>Shardy</h2>"
+            b"<p>" + b"x" * 80 + b"</p></body></html>"
         )
-        self.assertEqual(res_llmd.returncode, 0, res_llmd.stderr)
-        self.assertIn(
-            "https://raw.githubusercontent.com/llm-d/llm-d/main/README.md",
-            res_llmd.stdout,
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_make_mock_http_response(html_bytes, content_type="text/html"),
+        ) as mock_urlopen:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.handle_source(
+                    "shardy-docs", dry_run=False, max_chars=40, timeout=5.0
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_urlopen.call_count, 1)
+            out = buf.getvalue()
+            self.assertIn("Shardy", out)
+            self.assertNotIn("bad()", out)
+            self.assertIn("[Truncated at 40 chars;", out)
+
+        fallback_resp = _make_mock_http_response(
+            b"# Changelog\n- Added Shardy updates\n", content_type="text/plain"
         )
-
-        res_chg = run_cli(FETCH_SCRIPT, "--changelog", "jax", "--dry-run")
-        self.assertEqual(res_chg.returncode, 0, res_chg.stderr)
-        self.assertIn("https://raw.githubusercontent.com/jax-ml/jax/", res_chg.stdout)
-
-        res_pypi = run_cli(FETCH_SCRIPT, "--pypi", "jax", "--dry-run")
-        self.assertEqual(res_pypi.returncode, 0, res_pypi.stderr)
-        self.assertIn("https://pypi.org/pypi/jax/json", res_pypi.stdout)
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=[urllib.error.URLError("primary unavailable"), fallback_resp],
+        ) as mock_urlopen:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.handle_changelog(
+                    "jax", dry_run=False, max_chars=500, timeout=5.0
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_urlopen.call_count, 2)
+            self.assertIn("Added Shardy updates", buf.getvalue())
 
     def test_unknown_keys_exit_nonzero(self) -> None:
         res_src = run_cli(FETCH_SCRIPT, "--source", "does-not-exist", "--dry-run")
