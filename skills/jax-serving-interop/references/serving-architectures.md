@@ -99,8 +99,9 @@ For models without token-by-token KV-cache scheduling -- such as **recommender s
 2. **XLA Serving Engine (XSE, open-sourced Nov 2026; evolved from Neptune Serving Engine / NSE)**:
    - Deploys as a prebuilt **Python-free C++ container** (`us-docker.pkg.dev/xla-serving-engine/xla-serving/*`) executing directly on **PJRT** (single-host or multi-host TPU/GPU/CPU).
    - Provides built-in dynamic batching, model warmup, ahead-of-time compilation, `CompositeProcessor` host pre/post-processing, multi-version hot-swap, and low-jitter tail latency.
-3. **Standalone Native Binaries via Direct PJRT C API**:
-   - When embedding inference inside C++, Rust, or Go apps without a serving daemon, load the PJRT plugin via `dlopen` -> `GetPjRtApi()` -> either `PJRT_Executable_DeserializeAndLoad` (AOT `executable.pjrt`) or `PJRT_Client_Compile` (portable StableHLO bytecode). See [export-stablehlo-pythonless.md](export-stablehlo-pythonless.md).
+3. **Standalone Native Binaries (`Direct PJRT C API` vs. `IREE`)**:
+   - Use **Direct PJRT C API** (`dlopen` -> `GetPjRtApi()`) when deploying onto known server TPU/CUDA/ROCm hosts where 100% XLA/Pallas custom-call parity matters and bundling a 100MB+ PJRT plugin `.so` is acceptable.
+   - Use **IREE** (`jax.export` StableHLO -> `iree-compile` `.vmfb` / static C lib + `iree/runtime/api.h`) when you need a **sub-10MB compiler-free pure-C runtime**, **CUDA-free cross-vendor GPU portability** (Vulkan, Metal, ROCm, CPU), or `dlopen`-free static linking. See the full pros/cons matrix in [export-stablehlo-pythonless.md](export-stablehlo-pythonless.md).
 
 ```python
 import jax
@@ -130,9 +131,11 @@ xsm.save(
 
 ---
 
-## 4. Edge & On-Device Deployment: Qwix ODML + LiteRT `2.5+` (`ML Drift`) & IREE
+## 4. Edge, Desktop & On-Device Deployment: `LiteRT 2.5+` (`ML Drift`) vs. `IREE`
 
-Edge runtimes (mobile CPUs, GPUs, NPUs) often lack floating-point matrix units and require **static-range integer quantization** across every operator, plus operator fusion (e.g., `matmul + add + relu`). For on-device LLMs, pair **LiteRT `2.5+`** (`ai-edge-litert>=2.5.0`, using **`ML Drift`**, `google-ai-edge/ml-drift`, its cross-platform GPU engine replacing legacy TFLite GPU delegates across OpenGL ES/OpenCL/Metal/WebGPU) with **LiteRT-LM** (KV cache, tokenization, streaming) and benchmark/debug at scale in **Google AI Edge Portal**; for **Vulkan, Metal, or RISC-V/embedded** targets outside Google AI Edge, compile `jax.export` **StableHLO** via **IREE** (`iree-compile` -> `.vmfb`).
+Choose between **LiteRT** and **IREE** based on hardware delegates vs. StableHLO graph generality:
+- **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)**: Best when targeting **Android/iOS/Web (`LiteRT.js`)** with static-range INT4/INT8 operator fusion, **`ML Drift`** mobile/browser GPUs (`google-ai-edge/ml-drift`: OpenGL ES, OpenCL, Metal, WebGPU), smartphone vendor NPUs (Qualcomm, MediaTek, Google Tensor, Core ML), and **Google AI Edge Portal** device-farm benchmarking. *Watchout*: `.tflite` FlatBuffer lowering can reject FFT/STFT, intricate `lax.scan`/`while_loop`, or SciML ops.
+- **`jax.export` (StableHLO) -> IREE (`iree-compile` + `iree-runtime`)**: Best when `.tflite` lowering fails on rich StableHLO control-flow/FFT/SciML graphs, when shipping lightweight **Vulkan / Metal / AMD ROCm / CPU** single-file binaries without CUDA or 100MB+ PJRT plugins, or when static-linking (`.a` / `emitc`) into bare-metal, RTOS, or RISC-V targets (*tradeoff*: no turnkey smartphone vendor-NPU delegates or Cloud TPU support).
 
 ```python
 import ai_edge_jax

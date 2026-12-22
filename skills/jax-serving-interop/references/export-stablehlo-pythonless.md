@@ -119,54 +119,68 @@ Regardless of host language (**C++**, **Rust**, **Go**, **Swift/Kotlin**, **C#**
 2. **Explicit Accelerator Memory & Donated-Buffer Lifecycle (`must`)**:
    - `XLA_PYTHON_CLIENT_PREALLOCATE=false` applies only to Python `jaxlib`. Native Direct PJRT binaries **must** pass explicit `PJRT_NamedValue` `create_options` (e.g., `preallocate=false` or bounded `memory_fraction` / `allocator`) to `PJRT_Client_Create` so co-located services and `pytest` cross-runtime parity harnesses do not OOM.
    - Never read or reuse host/device buffers donated to `PJRT_LoadedExecutable_Execute` or before completion `PJRT_Event`s resolve.
-3. **Graph-First Math vs. Plugin-Free Pure-Core Host Helpers (`J-FFI-BOUNDARY`, `J-SINGLE-PATH`)**:
-   - Prefer baking deterministic tensor pre/post-processing (image normalization, letterbox math, RoPE / M-RoPE position IDs, box decoding, `static_padded_nms` / Top-K) directly into the **`jax.export` StableHLO graph** (or **XSE `CompositeProcessor`**) to eliminate cross-language re-implementation drift.
-   - When host-language logic is unavoidable (tokenization, chat templates, image decode, dynamic host NMS, KV-cache ring pointers), isolate it inside a **PJRT-plugin-free pure core library/module** and test it directly against Python reference outputs (`ctest` / `cargo test` / `go test` or FFI bindings).
-4. **Plugin-Free Artifact Validation Mode for CPU CI (`should`, prevents Dead-Input Test Mirages)**:
-   - Parse CLI arguments, sidecar `metadata.json`, and `.safetensors` / StableHLO headers **before** `dlopen`ing GPU/TPU-only PJRT plugins, or expose a `--check-artifacts` / CPU-PJRT validation subcommand.
-   - This allows GPU-less CI runners to pass corrupted `.safetensors` or mismatched metadata directly into the native binary and assert specific parser failure exit codes (rather than falling back to zero-argument CLI `"Usage:"` smoke checks that leave test fixtures unexercised).
+3. **Graph-First Math vs. Plugin-Free Pure-Core Host Helpers (`should`, `J-FFI-BOUNDARY`, `J-SINGLE-PATH`)**:
+   - Prefer baking deterministic tensor pre/post-processing (e.g., input normalization, positional ID computation, sampling/Top-K filtering, or static padded reductions) directly into the **`jax.export` StableHLO graph** (or **XSE `CompositeProcessor`**) to eliminate cross-language re-implementation drift.
+   - When host-language logic is unavoidable (tokenization, chat templates, media decode, dynamic post-processing, KV-cache ring pointers), isolate it inside a **PJRT-plugin-free pure core library/module** and test it directly against Python reference outputs (`ctest` / `cargo test` / `go test` or FFI bindings).
+4. **Plugin-Free Artifact Validation Mode for CPU CI (`should` for architecture; `must` if tests construct parser fixtures)**:
+   - **Recommended architecture (`should`)**: Parse CLI arguments, sidecar `metadata.json`, and `.safetensors` / StableHLO headers **before** `dlopen`ing GPU/TPU-only PJRT plugins, or expose a `--check-artifacts` / CPU-PJRT validation subcommand.
+   - **No dead-input tests (`must`, `J-INVARIANT-TESTS`)**: Any CI test that constructs corrupted `.safetensors` or mismatched metadata **must** pass that fixture to the native parser and assert the parser error status (never substitute a zero-argument CLI `"Usage:"` smoke check that leaves the fixture unread).
 5. **Sidecar Calling-Convention Manifest & 3-Way Numerical Parity (`J-INVARIANT-TESTS`)**:
    - Ship an explicit sidecar manifest (or `xla-saved-model` `ServingConfig`) locking down input/output tensor ordering, static shape buckets / `symbolic_shape` bounds, memory layout (`NHWC` vs. `NCHW`), quantization scale dtypes, and donated-input indices.
    - Verify 3-way numerical parity on golden inputs: `jax.jit(fn)` <-> `jax.export.deserialize(blob).call(...)` <-> native runtime (`xla_saved_model_runner`, Direct PJRT binary, `ai_edge_litert` `Interpreter`, or `iree-run-module`).
 
 ---
 
-## 4. Edge & On-Device Deployment
+## 4. Cross-Vendor AOT, Mobile & On-Device Deployment (`IREE` vs. `LiteRT 2.5+`)
 
 ### 4.1 Google LiteRT `2.5+`, LiteRT-LM & `ML Drift` (`google-ai-edge`)
 
-**LiteRT** (`ai-edge-litert 2.5+`, the evolution of TensorFlow Lite) and **LiteRT-LM** (C++ orchestration for on-device LLMs managing KV caches, tokenization, and streaming) power Android, iOS, embedded Linux, MCUs, and Web (`LiteRT.js` WebGPU/WebGL) via XNNPACK CPU, GPU, Core ML, and vendor NPU delegates.
+**LiteRT** (`ai-edge-litert 2.5+`, the evolution of TensorFlow Lite) and **LiteRT-LM** (C++ orchestration for on-device LLMs managing KV caches, tokenization, and streaming) target Android, iOS, embedded Linux, MCUs, and Web (`LiteRT.js` WebGPU/WebGL) via XNNPACK CPU, **`ML Drift`** GPU, Core ML, and smartphone vendor NPU delegates.
 
-- **`ML Drift` (`https://github.com/google-ai-edge/ml-drift`, Oct 2026)**: Open-source cross-platform on-device GPU compute engine inside **LiteRT** replacing legacy TFLite GPU delegate modules. Abstracts **OpenGL ES**, **OpenCL**, **Metal**, and **WebGPU** under one portable GPU backend with enhanced **5D tensor support** and higher on-device **GenAI** throughput.
-- **Google AI Edge Portal**: Managed benchmarking and debugging suite for testing on-device ML & LLM latency, memory, and numerical parity at scale across real mobile hardware targets before release.
+- **`ML Drift` (`https://github.com/google-ai-edge/ml-drift`, Oct 2026)**: Open-source cross-platform on-device GPU compute engine inside **LiteRT** replacing legacy TFLite GPU delegate modules across **OpenGL ES**, **OpenCL**, **Metal**, and **WebGPU** with **5D tensor support** and improved on-device **GenAI** throughput.
+- **Google AI Edge Portal**: Managed device-farm benchmarking and numerical parity suite across real mobile SoCs before release.
 - **Recommended JAX Integer Path**: Apply fusion-aware static-range QAT with **`qwix.OdmlQatProvider`** -> convert via **`qwix.OdmlConversionProvider`** -> export full-integer `.tflite` using **`ai_edge_jax.convert(..., _litert_converter_flags={"_experimental_strict_qdq": True})`**.
-- **Legacy Fallback (`jax2tf` -> SavedModel -> TFLite)**: Google AI Edge still documents `jax2tf.convert` -> `tf.saved_model.save` -> `TFLiteConverter` for legacy TF pipelines, but avoid introducing `jax2tf` in greenfield JAX projects where Qwix ODML + `ai_edge_jax` (or StableHLO-based tooling) suffices.
+- **Strengths & Watchouts**:
+  - **Pros**: Unmatched turnkey mobile OS integration (Android/iOS), vendor NPU delegates (Qualcomm QNN, MediaTek NeuroPilot, Google Tensor, Apple Core ML), `LiteRT.js` browser delivery, and Qwix ODML INT4/INT8 operator fusion.
+  - **Cons**: Lowers through the `.tflite` FlatBuffer operator set -- graphs using FFT/STFT audio transforms, intricate `lax.scan`/`while_loop` control flow, complex dynamic slicing, or SciML ODE solvers (`Diffrax`) frequently hit unsupported-op conversion failures where **IREE** succeeds out of the box. *(Avoid introducing legacy `jax2tf -> SavedModel -> TFLiteConverter` in greenfield JAX projects.)*
 
-### 4.2 IREE (`iree.dev`) for Vulkan, Metal & Embedded / RISC-V NPUs
+### 4.2 IREE (`iree.dev`) for Lightweight Single-Binary, Cross-Vendor GPU & Full-StableHLO AOT
 
-When deploying outside Google's XLA/LiteRT stack -- such as **Vulkan**, **Apple Metal**, desktop/mobile **bare-metal CPUs**, or custom **RISC-V/embedded NPUs** -- compile JAX's **StableHLO** output ahead-of-time with **IREE**:
+**IREE** (`iree-org/iree`) is an **MLIR / StableHLO-native AOT compiler (`iree-compile`) and ultra-lightweight pure-C runtime (`iree-runtime`, `iree/runtime/api.h`)** spanning desktop/workstation GPUs, servers, mobile, WebAssembly, and bare-metal embedded targets. Do **not** treat IREE merely as a niche embedded fallback -- it is often the strongest choice when **PJRT plugins are too heavy/CUDA-locked** or **LiteRT `.tflite` conversion rejects valid StableHLO ops**:
 
 ```bash
-# 1. Export StableHLO bytecode or .mlir from jax.export (static or refined shapes)
-# 2. AOT compile to an IREE FlatBuffer module (.vmfb)
+# 1. Export portable StableHLO bytecode or .mlir from jax.export
+# 2. AOT compile to an IREE FlatBuffer module (.vmfb) for Vulkan, Metal, ROCm, CUDA, or CPU
 iree-compile model_stablehlo.mlir \
   --iree-input-type=stablehlo \
-  --iree-hal-target-backends=vulkan \
+  --iree-hal-target-backends=vulkan-spirv \
   -o model_vulkan.vmfb
 
-# 3. Execute in a tiny Python-free C/C++ app via iree-runtime (HAL + VM)
-iree-run-module --module=model_vulkan.vmfb --function=main --input="1x3x224x224xf32=0"
+# 3. Execute in any Python-free C/C++/Rust/Zig/C#/Swift/Go app via iree/runtime/api.h
+iree-run-module --module=model_vulkan.vmfb --function=main --input="1x224x224x3xf32=0"
 ```
+
+- **Strengths & Watchouts**:
+  - **Pros**:
+    1. **Sub-MB to few-MB compiler-free C11 runtime**: Separates the heavy MLIR compiler completely from `iree-runtime`, avoiding the **100s of MB to multi-GB** `.so` footprint of Direct PJRT plugins (`xla_cuda_plugin.so`, `xla_cpu_plugin.so`).
+    2. **First-class StableHLO / MLIR fidelity**: Compiles raw `jax.export` StableHLO (including `lax.scan`/`while_loop`, FFT/STFT, dynamic shapes, and SciML graphs) without `.tflite` op-set translation bottlenecks.
+    3. **Cross-vendor GPU & OS portability without CUDA**: Targets **Vulkan (`vulkan-spirv`)**, **Apple Metal (`metal-spirv`)**, **AMD ROCm (`rocm`/HIP)**, **CUDA**, **multi-threaded CPU (`llvm-cpu`)**, and **WebAssembly** -- ideal for shipping single-file binaries to Windows, Linux, macOS, AMD Radeon, Intel Arc, or Steam Deck machines without preinstalled CUDA toolkits.
+    4. **Zero-`dlopen` static linking & `EmitC`**: Compiles models directly into static `.o`/`.a` object libraries or C source (`emitc`) for single-binary, sandboxed, RTOS, or RISC-V deployments where dynamic plugin loading is impossible.
+  - **Cons**:
+    1. **No Cloud TPU backend & no opaque `jaxlib`/Pallas custom calls**: Cannot target Cloud TPUs, and rejects `jax.export` graphs containing platform-specific XLA/Pallas/CuTe custom calls unless lowered to pure StableHLO or implemented as custom IREE HAL/VM calls.
+    2. **Fewer turnkey mobile SoC NPU delegates than LiteRT**: Does not bundle out-of-the-box smartphone NPU delegates (Qualcomm/MediaTek/Tensor/Core ML) or Google AI Edge Portal integration.
+    3. **Per-target `.vmfb` AOT matrix & no built-in serving daemon**: Requires building `.vmfb` artifacts per target HAL/architecture (or bundling multi-target modules) and relies on your host app (or an upper serving layer) for HTTP/gRPC batching and paged-KV scheduling.
 
 ---
 
-## 5. Choosing the Right Python-Free or Edge Path
+## 5. Choosing the Right Python-Free or Edge Path: Pros, Cons & Tradeoff Matrix
 
-| Target Environment | Recommended Path | Artifact Format | Key Tradeoff |
-| :--- | :--- | :--- | :--- |
-| **Server Non-LLM / High-QPS Microservice** | **XLA Serving Engine (`XSE` / NSE)** | `xla-saved-model` (StableHLO + TensorStore) | Full batching, warmup, multi-host TPU/GPU; zero Python GIL |
-| **Standalone C++ / Rust / Go Binary (Known GPU/TPU)** | **Direct PJRT C API (AOT)** | `executable.pjrt` + `metadata.json` | Fastest startup (ms), smallest runtime; tied to target HW/plugin |
-| **Standalone Native Binary (Multi-GPU Portability)** | **Direct PJRT C API (Compile + Cache)** | StableHLO bytecode (`jax.export`) | Hardware-portable across SKUs/drivers; first-run compile latency |
-| **Android / iOS / Vendor NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)** | Quantized `.tflite` | Best mobile GPU (`ML Drift`), NPU & XNNPACK coverage; benchmark via Google AI Edge Portal |
-| **Vulkan / Metal / Embedded / RISC-V** | **`jax.export` (StableHLO) -> `iree-compile`** | `.vmfb` + C `iree-runtime` | Tiny embedded C VM; works where XLA/PJRT plugins are unavailable |
-| **Autoregressive Long-Context LLMs** | **`vLLM-JAX` / `SGLang-JAX` (+ `llm-d 1.1` / `TPU Sync`)** | Safetensors / Orbax + Pallas KV | PagedAttention / Radix KV sharing & lock-free KV tiering beat static-graph engines |
+Evaluate all five production paths against **footprint**, **hardware/vendor reach**, **StableHLO/custom-op fidelity**, and **operational features** before recommending an architecture:
+
+| Runtime Path | Artifact & Runtime Size | Key Pros (Strengths) | Key Cons (Limitations) | Pick This First When... |
+| :--- | :--- | :--- | :--- | :--- |
+| **XLA Serving Engine (`XSE` + `xla-saved-model`)** | `xla-saved-model` (StableHLO + TensorStore); heavy C++ server container | Built-in dynamic batching, warmup, AOT compile, `CompositeProcessor`, multi-host Cloud TPU & GPU, zero Python GIL | Container-daemon model (not embeddable in client/desktop/mobile apps); static/short-step graphs; `0.0.13` test extra pins `jax<0.12.2` | Deploying high-QPS non-LLM microservices (recommenders, encoders, diffusion, SR) on Cloud TPU or datacenter GPUs |
+| **Direct PJRT C API (`pjrt_c_api.h`, AOT `.pjrt` or StableHLO)** | `.pjrt` or StableHLO + `.safetensors`; **100s of MB–GB** PJRT plugin `.so` | Bit-exact XLA parity with `jax.jit`; supports Cloud TPU, CUDA, ROCm & CPU; keeps matching-platform `jaxlib`/Pallas/FFI custom calls; ms AOT load | Massive plugin/CUDA footprint blocks lightweight end-user downloads; requires `dlopen` + explicit `preallocate=false`; no mobile NPU or Vulkan/Metal | Embedding JAX directly inside a C++/Rust/Go/C#/Swift/Zig server or workstation binary on known TPU or CUDA/ROCm hardware |
+| **IREE (`iree-compile` + `iree-runtime` C API)** | `.vmfb` (or static `.a`/`emitc`); **sub-MB to few-MB** pure-C runtime | Tiny compiler-free C runtime; native StableHLO fidelity (FFT/STFT, `scan`, SciML); cross-vendor Vulkan/Metal/ROCm/CPU without CUDA; static-linkable (`no dlopen`) | No Cloud TPU support; cannot run opaque `jaxlib`/Pallas custom calls; lacks turnkey smartphone vendor-NPU delegates; no built-in batching server | Shipping sub-10MB single-file apps, targeting non-CUDA desktop/edge GPUs (Vulkan/Metal/ROCm), static-linking without `dlopen`, or hitting `.tflite` op-lowering limits |
+| **LiteRT `2.5+` / LiteRT-LM (`ML Drift` + Qwix ODML)** | Quantized `.tflite`; ~few-MB mobile/web runtime + delegates | Turnkey Android/iOS/Web (`LiteRT.js`), **`ML Drift`** GPU (GLES/OpenCL/Metal/WebGPU), smartphone vendor NPUs, Qwix ODML INT4/INT8 fusion, AI Edge Portal | `.tflite` FlatBuffer lowering fails or degrades on complex StableHLO ops (FFT/STFT, intricate `scan`/`while_loop`, SciML); no TPU/multi-GPU server support | Deploying quantized mobile/browser apps or on-device LLMs (`LiteRT-LM`) leveraging smartphone NPUs and mobile GPUs |
+| **`vLLM-JAX` / `SGLang-JAX` (+ `llm-d 1.1` / `TPU Sync`)** | Safetensors / Orbax + Pallas paged-KV kernels; Python + XLA cluster | Continuous batching, PagedAttention / Radix prefix caching, disaggregated E/P/D routing, lock-free `PJRT_RawBuffer` KV tiering | Full Python + XLA server stack; intended for datacenter TPU/GPU clusters rather than standalone native binaries or edge devices | Serving autoregressive long-context LLMs/VLMs or cooperative RL rollout fleets at high throughput |

@@ -40,8 +40,9 @@ Separate domain math from execution mechanics when porting or writing models. Ex
 | Data-dependent `if`/`else` on arrays | `jax.lax.cond`, `jax.lax.switch`, or `jnp.where` | Avoids `TracerBoolConversionError` inside `@jax.jit` (`must`) |
 | In-place mutation / hidden state / global RNG | Pure fn + `x.at[...].set(v)` or scoped `jax.new_ref`; explicit `jax.random.key` | Avoids aliasing traps and frozen trace-time `random`/`np.random` (`must`) |
 | Dynamic shapes inside loops | Static padding / length bucketing; `jax.export.symbolic_shape` at export | Avoids per-shape recompilation while supporting polymorphic serving |
-| Per-step `.item()` / `print()` in `@jit`/hot loops | `jax.debug.callback` or cadence-throttled host telemetry | Preserves asynchronous device dispatch (`must`) |
-| Manual `DataLoader` + DDP rank plumbing | **Grain** (`IterDataset`) + global `NamedSharding` / **Shardy** | Gives deterministic checkpoint replay and compiler-managed collectives |
+| Scalar `float` thresholds/weights in `static_argnames` | Traced scalar `float` arguments (`static_argnames` only for shape/branch `int`/callable) | Prevents XLA recompilation on hyperparameter or threshold sweeps (`IDIOM-010`) |
+| Per-step `.item()` / `print()` in `@jit`/hot loops | `jax.debug.callback`, cadence-throttled host reads, or 1-step async prefetch | Preserves asynchronous device dispatch (`IDIOM-001`, `IDIOM-006`, `must`) |
+| Manual `DataLoader` + DDP rank plumbing | **Grain** (`to_iter_dataset().batch()`, `IDIOM-011`) + global `NamedSharding` / **Shardy** | Gives deterministic checkpoint replay and compiler-managed collectives |
 
 <a id="J-SINGLE-PATH"></a>
 ### J-SINGLE-PATH: Expose One Canonical Implementation Path (`should`)
@@ -56,8 +57,8 @@ Expose one canonical implementation path per module. Treat `flax.nnx.bridge` (du
 **Why:** Embedding numerical or business logic inside FFI glue couples domain algorithms to ABI internals and blocks standalone testing.
 
 Keep domain math and numerical algorithms in JAX/StableHLO or a standalone PJRT-plugin-free core library; FFI wrappers **must** only marshal buffer descriptors, validate shapes/dtypes/layouts/alignment, and translate error statuses. This applies equally to in-process `jax.ffi` handlers (`register_ffi_target` / `ffi_call`) and Python-free **Direct PJRT C API**, **XSE**, **LiteRT / `ML Drift`**, or **IREE** binaries in any host language (C++, Rust, Go, Swift/Kotlin, C#, WASM):
-- Validate untrusted `.safetensors` / artifact headers with **checked 64-bit integer multiplication** (`prod(shape) * dtype_bytes`) **before** `dlopen`ing accelerator PJRT plugins (or expose a plugin-free `--check-artifacts` mode for CPU CI).
-- Pass explicit `preallocate=false` / `memory_fraction` options to `PJRT_Client_Create` (`XLA_PYTHON_CLIENT_PREALLOCATE` is Python-only), and run direct Python-vs-native unit parity tests on any host pre/post-processing helpers.
+- **Header, memory & donated-buffer safety (`must`)**: Bound header byte size, compute tensor byte length (`prod(shape) * dtype_bytes`) with **checked 64-bit integer multiplication**, pass explicit `preallocate=false` / `memory_fraction` options to `PJRT_Client_Create` (`XLA_PYTHON_CLIENT_PREALLOCATE` is Python-only), and never read donated buffers or unresolved `PJRT_Event` outputs.
+- **Pre-`dlopen` validation & pure-core testability (`should`)**: Parse CLI flags, manifests, and `.safetensors` / StableHLO headers **before** `dlopen`ing accelerator PJRT plugins (or expose a plugin-free `--check-artifacts` mode for GPU-less CPU CI), and run direct Python-vs-native unit parity tests on any host pre/post-processing helpers.
 
 <a id="J-STRONG-TYPES"></a>
 ### J-STRONG-TYPES: Typed PyTrees, Two-Layer Type Checking (`Pyrefly` + `jaxtyping`), `Ruff`, and `AxisType.Explicit` (`must` / `should`)
@@ -69,9 +70,9 @@ Keep domain math and numerical algorithms in JAX/StableHLO or a standalone PJRT-
    - **`Pyrefly` (`pyrefly>=1.5`, Default)**: Standard static checker adopted upstream across `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`, with optional `@static_jaxtyping` static tensor-shape inference. Always configure `[tool.pyrefly]` explicitly so CLI runs do not fall back to a minimal unconfigured preset.
    - **Contextual Alternatives**: Use **`Pyright` / `basedpyright`** for **Equinox / SciML** codebases (setting `reportIncompatibleVariableOverride = false` for `eqx.AbstractVar`), or **`ty` (`ty>=1.5`)** when standardizing on an all-Astral `uv` + `ruff` + `ty` stack or incremental CI baselines (`ty check --update-baseline`). Never use **`pytype`** (archived March 2026, frozen at `2024.10.11`, Python `<=3.12`).
 3. **Layer 2 — Trace-Time / Test-Time Shape & Dtype Checking (`jaxtyping` + `beartype`)**:
-   - Prefer `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `install_import_hook`) in test suites for zero-overhead package-wide checks (avoid leaving sibling `types.py` / `losses.py` modules unchecked when only one module uses `@jaxtyped`, `IDIOM-007`). When decorating compiled boundaries directly, place `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` (`must` so checks run once at trace time, `IDIOM-003`), and **must** omit `from __future__ import annotations` across `jaxtyping`-checked packages (`IDIOM-004`).
+   - Prefer `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `install_import_hook`) in test suites for zero-overhead package-wide checks (avoid leaving sibling modules unchecked when only one module uses `@jaxtyped`, `IDIOM-007`). When decorating compiled boundaries directly, place `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` and `@chex.assert_max_traces(...)` (`must` so checks and trace counters run at trace time rather than every call, `IDIOM-003`), and **must** omit `from __future__ import annotations` across `jaxtyping`-checked packages (`IDIOM-004`).
 4. **JAX-Safe `Ruff` Configuration (`ruff>=0.17.8`)**:
-   - Enable `select = ["E", "F", "I", "UP", "B"]` (`B023` catches Python loop-variable closure bugs inside `lax.cond` / `jit`), ignore `"F722"` (multi-axis `jaxtyping` strings) plus `"E731"`/`"E741"` (idiomatic `jax.tree.map` lambdas and math names), prepend a leading space on 1D shapes (`Float[Array, " dim"]`) instead of `# noqa: F821` (`IDIOM-008`), and never enable `"FA"` (`flake8-future-annotations`).
+   - Enable `select = ["E", "F", "I", "UP", "B"]` (`B023` catches Python loop-variable closure bugs inside `lax.cond` / `jit`), ignore `"F722"` (multi-axis `jaxtyping` strings) plus `"E731"`/`"E741"` (idiomatic `jax.tree.map` lambdas and math names), prepend a leading space on 1D shapes (`Float[Array, " dim"]`) instead of `# noqa: F821` (`IDIOM-008`), and never enable `"FA"` (`flake8-future-annotations`, `IDIOM-012`).
 
 ```toml
 # pyproject.toml (recommended late-2026 JAX lint + 2-layer typing setup)

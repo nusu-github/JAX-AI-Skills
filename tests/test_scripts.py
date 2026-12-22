@@ -921,8 +921,8 @@ class TestAuditJaxProject(unittest.TestCase):
                 "    return x + jax.random.normal(key, x.shape)\n\n"
                 "@partial(jax.jit, static_argnums=(1,))\n"
                 "@jaxtyped(typechecker=beartype)\n"
-                "def good_partial(x: Float[Array, 'n'], scale: float) -> Float[Array, 'n']:\n"
-                "    return x * scale\n\n"
+                "def good_partial(x: Float[Array, 'n'], axis: int) -> Float[Array, 'n']:\n"
+                "    return jax.numpy.flip(x, axis=axis)\n\n"
                 "@jax.jit\n"
                 "def shadowed_param(x, random):\n"
                 "    return x + random.normal(x)\n\n"
@@ -976,6 +976,9 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertEqual(canon_data["findings"], [])
             self.assertIn("orbax", canon_data["modern_signals"])
             self.assertIn("orbax.checkpoint.v1", canon_data["modern_signals"])
+            self.assertNotIn(
+                "orbax.checkpoint.experimental.v1", canon_data["modern_signals"]
+            )
 
             exp_py = Path(tmp) / "exp_orbax.py"
             exp_py.write_text(
@@ -989,7 +992,10 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertEqual(res_exp.returncode, 0, res_exp.stderr)
             exp_data = json.loads(res_exp.stdout)
             self.assertIn("orbax", exp_data["modern_signals"])
-            self.assertIn("orbax.checkpoint.v1", exp_data["modern_signals"])
+            self.assertIn(
+                "orbax.checkpoint.experimental.v1", exp_data["modern_signals"]
+            )
+            self.assertNotIn("orbax.checkpoint.v1", exp_data["modern_signals"])
             self.assertEqual(
                 [(f["rule_id"], f["line"], f["severity"]) for f in exp_data["findings"]],
                 [("API-020", 1, "info")],
@@ -1280,6 +1286,235 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
             clean_data = json.loads(res_clean.stdout)
             self.assertEqual(clean_data["findings"], [], clean_data["findings"])
+
+    def test_v160_meta_feedback_fixes_and_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src" / "meta_pkg").mkdir(parents=True)
+            (repo / "cpp_pjrt").mkdir(parents=True)
+            (repo / "rust_runner" / "src").mkdir(parents=True)
+
+            # 1. pyproject.toml with "JAX 0.12" in description (line 4), jax>=0.12.1 on line 6,
+            #    and [tool.ruff.lint] with "FA" selected + missing "F722" ignore (IDIOM-012)
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "meta-audit-pkg"\n'
+                'version = "0.1.0"\n'
+                'description = "Complete pure JAX 0.12 stack for native PJRT"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.1",\n'
+                '  "jaxtyping>=0.3.11",\n'
+                '  "beartype>=0.23",\n'
+                "]\n"
+                "[tool.pytest.ini_options]\n"
+                'addopts = "--jaxtyping-packages=meta_pkg,beartype.beartype"\n'
+                "[tool.ruff.lint]\n"
+                'select = ["E", "F", "FA"]\n'
+                'ignore = ["E731"]\n',
+                encoding="utf-8",
+            )
+
+            # 2. Native C++, CMake, Rust, and Bazel files (zero findings, populate modern_signals)
+            cpp_file = repo / "cpp_pjrt" / "runner.cpp"
+            cpp_file.write_text(
+                "// Native Direct PJRT runner\n"
+                '#include "xla/pjrt/c/pjrt_c_api.h"\n'
+                "int main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            (repo / "cpp_pjrt" / "CMakeLists.txt").write_text(
+                'set(PJRT_INCLUDE_DIR "/opt/xla/include")\n'
+                "add_executable(runner runner.cpp)\n",
+                encoding="utf-8",
+            )
+            (repo / "rust_runner" / "src" / "main.rs").write_text(
+                "// Rust PJRT wrapper\n"
+                "fn main() { let _ = \"pjrt-rs\"; }\n",
+                encoding="utf-8",
+            )
+            (repo / "BUILD.bazel").write_text(
+                'cc_binary(name = "edge_vm", deps = ["//iree/runtime:vm", "//litert/cc:model"])\n',
+                encoding="utf-8",
+            )
+
+            # Verify standalone .cpp scan detects pjrt_c_api from #include with zero findings
+            res_cpp = run_cli(AUDIT_SCRIPT, str(cpp_file), "--json")
+            self.assertEqual(res_cpp.returncode, 0, res_cpp.stderr)
+            cpp_data = json.loads(res_cpp.stdout)
+            self.assertEqual(cpp_data["findings"], [])
+            self.assertIn("pjrt_c_api", cpp_data["modern_signals"])
+
+            # 3. Extended IDIOM-003 (assert_max_traces above jit) + IDIOM-010 (static float args)
+            (repo / "src" / "meta_pkg" / "postprocess.py").write_text(
+                "from functools import partial\n"
+                "import chex\n"
+                "import jax\n"
+                "from jaxtyping import Array, Float\n\n"
+                "@chex.assert_max_traces(n=1)\n"
+                "@jax.jit\n"
+                "def bad_trace_guard(x: Float[Array, ' n']) -> Float[Array, ' n']:\n"
+                "    return x + 1.0\n\n"
+                "@jax.jit\n"
+                "@chex.assert_max_traces(n=1)\n"
+                "def good_trace_guard(x: Float[Array, ' n']) -> Float[Array, ' n']:\n"
+                "    return x + 1.0\n\n"
+                '@partial(jax.jit, static_argnames=("obj_thr", "keep_top_k", "match_thr"))\n'
+                "def filter_items(\n"
+                "    x: jax.Array, obj_thr: float = 0.25, keep_top_k: int = 300, match_thr=0.5\n"
+                ") -> jax.Array:\n"
+                "    return x[:keep_top_k]\n\n"
+                "@partial(jax.jit, static_argnums=(1,))\n"
+                "def scale_optional(x: jax.Array, alpha: float | None = None) -> jax.Array:\n"
+                "    return x\n",
+                encoding="utf-8",
+            )
+
+            # 4. IDIOM-011: Grain .batch(...).to_iter_dataset(...) inverted chain
+            (repo / "src" / "meta_pkg" / "data_loader.py").write_text(
+                "import grain.python as grain\n\n"
+                "def make_bad_iter(source):\n"
+                "    ds = grain.MapDataset.source(source)\n"
+                "    return ds.batch(batch_size=8, drop_remainder=True).to_iter_dataset()\n\n"
+                "def make_good_iter(source):\n"
+                "    ds = grain.MapDataset.source(source)\n"
+                "    return ds.to_iter_dataset().batch(batch_size=8, drop_remainder=True)\n",
+                encoding="utf-8",
+            )
+
+            # 5. IDIOM-006: Per-loop deduplication + array vs scalar guidance
+            (repo / "src" / "meta_pkg" / "eval_runner.py").write_text(
+                "import jax\n"
+                "import numpy as np\n\n"
+                "def eval_batches(model_fn, batches):\n"
+                "    forward_jit = jax.jit(model_fn)\n"
+                "    out = []\n"
+                "    for batch in batches:\n"
+                "        boxes, scores, embeds = forward_jit(batch)\n"
+                "        b_np = np.asarray(boxes)\n"
+                "        s_np = np.asarray(scores)\n"
+                "        e_np = np.asarray(embeds)\n"
+                "        out.append((b_np, s_np, e_np))\n"
+                "    return out\n\n"
+                "def train_batches(step_fn, batches):\n"
+                "    step_jit = jax.jit(step_fn)\n"
+                "    last = 0.0\n"
+                "    for batch in batches:\n"
+                "        loss, count = step_jit(batch)\n"
+                "        last = float(loss)\n"
+                "        _ = int(count)\n"
+                "    return last\n",
+                encoding="utf-8",
+            )
+
+            res = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            for sig in ("pjrt_c_api", "iree", "litert", "grain", "chex", "jaxtyping"):
+                self.assertIn(sig, data["modern_signals"])
+
+            # Verify DEPS-005 anchors on dependency line 6 (never description line 4)
+            deps_005 = [f for f in data["findings"] if f["rule_id"] == "DEPS-005"]
+            self.assertEqual(len(deps_005), 1, deps_005)
+            self.assertEqual((deps_005[0]["file"], deps_005[0]["line"]), ("pyproject.toml", 6))
+
+            # Verify IDIOM-003 flags outer @chex.assert_max_traces only once (line 6)
+            idiom_003 = [f for f in data["findings"] if f["rule_id"] == "IDIOM-003"]
+            self.assertEqual(
+                [(f["file"], f["line"], f["severity"]) for f in idiom_003],
+                [("src/meta_pkg/postprocess.py", 6, "warning")],
+            )
+
+            # Verify IDIOM-010 flags obj_thr, match_thr (line 16), and alpha (line 22), skipping keep_top_k
+            idiom_010 = [f for f in data["findings"] if f["rule_id"] == "IDIOM-010"]
+            self.assertEqual(
+                [(f["line"], f["match"], f["severity"]) for f in idiom_010],
+                [
+                    (16, "static float arg(s) in def filter_items: obj_thr, match_thr", "warning"),
+                    (22, "static float arg(s) in def scale_optional: alpha", "warning"),
+                ],
+            )
+
+            # Verify IDIOM-011 flags only ds.batch(...).to_iter_dataset() on line 5
+            idiom_011 = [f for f in data["findings"] if f["rule_id"] == "IDIOM-011"]
+            self.assertEqual(
+                [(f["file"], f["line"], f["severity"]) for f in idiom_011],
+                [("src/meta_pkg/data_loader.py", 5, "info")],
+            )
+
+            # Verify IDIOM-006 emits 1 finding per loop with distinct array vs scalar guidance
+            idiom_006 = [f for f in data["findings"] if f["rule_id"] == "IDIOM-006"]
+            self.assertEqual(len(idiom_006), 2, idiom_006)
+            eval_hit, train_hit = sorted(idiom_006, key=lambda f: f["line"])
+            self.assertEqual(eval_hit["line"], 9)
+            self.assertIn("(+2 more in loop)", eval_hit["match"])
+            self.assertIn("1-step async prefetch", eval_hit["recommendation"])
+            self.assertEqual(train_hit["line"], 20)
+            self.assertIn("(+1 more in loop)", train_hit["match"])
+            self.assertIn("log_interval_steps", train_hit["recommendation"])
+
+            # Verify IDIOM-012 flags "FA" as warning first
+            idiom_012 = [f for f in data["findings"] if f["rule_id"] == "IDIOM-012"]
+            self.assertEqual(
+                [(f["severity"], "FA" in f["match"]) for f in idiom_012],
+                [("warning", True)],
+                idiom_012,
+            )
+
+            # Removing "FA" while still missing "F722" ignore downgrades IDIOM-012 to info
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "meta-audit-pkg"\n'
+                'version = "0.1.0"\n'
+                'description = "Complete pure JAX 0.12 stack for native PJRT"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "jaxtyping>=0.3.11",\n'
+                '  "beartype>=0.23",\n'
+                "]\n"
+                "[tool.pytest.ini_options]\n"
+                'addopts = "--jaxtyping-packages=meta_pkg,beartype.beartype"\n'
+                "[tool.ruff.lint]\n"
+                'select = ["E", "F", "I", "UP", "B"]\n'
+                'ignore = ["E731"]\n',
+                encoding="utf-8",
+            )
+            res_no_f722 = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res_no_f722.returncode, 0, res_no_f722.stderr)
+            idiom_012_info = [
+                f
+                for f in json.loads(res_no_f722.stdout)["findings"]
+                if f["rule_id"] == "IDIOM-012"
+            ]
+            self.assertEqual(
+                [(f["severity"], "F722" in f["match"]) for f in idiom_012_info],
+                [("info", True)],
+                idiom_012_info,
+            )
+
+            # Adding "F722" to ignore clears IDIOM-012 completely (alongside DEPS-005)
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "meta-audit-pkg"\n'
+                'version = "0.1.0"\n'
+                'description = "Complete pure JAX 0.12 stack for native PJRT"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "jaxtyping>=0.3.11",\n'
+                '  "beartype>=0.23",\n'
+                "]\n"
+                "[tool.pytest.ini_options]\n"
+                'addopts = "--jaxtyping-packages=meta_pkg,beartype.beartype"\n'
+                "[tool.ruff.lint]\n"
+                'select = ["E", "F", "I", "UP", "B"]\n'
+                'ignore = ["F722", "E731", "E741"]\n',
+                encoding="utf-8",
+            )
+            res_fixed = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res_fixed.returncode, 0, res_fixed.stderr)
+            fixed_rules = {f["rule_id"] for f in json.loads(res_fixed.stdout)["findings"]}
+            self.assertNotIn("DEPS-005", fixed_rules)
+            self.assertNotIn("IDIOM-012", fixed_rules)
 
 
 def _make_mock_http_response(

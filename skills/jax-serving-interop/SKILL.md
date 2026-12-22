@@ -36,10 +36,10 @@ What are you exporting, deploying, or bridging?
  │    │    ├── K8s Prefix Routing, E/P/D Split & RL Time-Slicing ─▶ llm-d 1.1 (llm-d/llm-d) + GKE Inference Gateway
  │    │    └── High-Speed TPU KV Tiering & RL Weight Sync ────────▶ TPU Sync (google/tpu-sync 0.1.1+, tpu-sync-jax/torch)
  │    ├── Portable MLIR IR / Cross-Compiler Archival ─────────────▶ jax.export -> StableHLO bytecode (VHLO)
- │    ├── Python-Free Server Unary (Recommenders, Diffusion, SR) ─▶ XLA Serving Engine (XSE) + xla-saved-model (StableHLO + TensorStore)
- │    ├── Standalone Native C++ / Rust / Go Binary ───────────────▶ Direct PJRT C API (AOT .pjrt or StableHLO compile)
- │    ├── Mobile / Embedded / NPU / Web (Android, iOS, MCU) ──────▶ Qwix ODML + ai_edge_jax -> LiteRT 2.5+ / LiteRT-LM (ML Drift)
- │    └── Vulkan / Metal / Desktop / RISC-V NPU AOT ──────────────▶ jax.export (StableHLO) -> IREE (.vmfb)
+ │    ├── Managed Server Unary (Batching, Multi-Host TPU/GPU) ────▶ XLA Serving Engine (XSE) + xla-saved-model (StableHLO + TensorStore)
+ │    ├── Native Binary on Server TPU/CUDA (100% XLA/Pallas Parity)▶ Direct PJRT C API (AOT .pjrt or StableHLO; 100MB+ plugin OK)
+ │    ├── Lightweight / Cross-Vendor GPU / Full-StableHLO Binary ─▶ jax.export (StableHLO) -> IREE (.vmfb / static C lib; Vulkan/Metal/ROCm/CPU)
+ │    └── Mobile OS / Vendor NPU / Browser Delegate (INT4/INT8) ──▶ Qwix ODML + ai_edge_jax -> LiteRT 2.5+ / LiteRT-LM (ML Drift)
  └── PyTorch / Hugging Face Interop (Post-Transformers v5)
       ├── Research / hackable pure Flax NNX models ───────────────▶ Bonsai (jax-ml/bonsai) + Safetensors
       ├── Production-scale pretraining/inference models ──────────▶ MaxText / MaxDiffusion + Safetensors
@@ -72,11 +72,17 @@ blob = exp.serialize(vjp_order=0)        # Full Exported FlatBuffers bundle
 - **`llm-d 1.1` (`llm-d/llm-d` `v1.1.0`, CNCF Sandbox Dec 2026)**: Kubernetes control plane across GPUs and TPUs via vLLM/SGLang -- `GKE Inference Gateway` + `prefix-cache-aware-admitter` / `qos-contract` / `p2p-syncer` (>85% TTFT cut, 2.4x throughput on Ironwood), upstream gRPC **`DisaggregatedSet`** `E/P/D` pools with graduated token-aware P/D autoscaling, Multi-Cluster Hub Routing, Agent Substrate / ThunderAgent, `llm-d-async-processor`, and cooperative RL time-slicing (~40% -> >70% duty cycle).
 - **`TPU Sync` (`google/tpu-sync` `0.1.1+`)**: Native C++ KV-cache tiering (HBM <-> DRAM <-> SSD <-> Managed Lustre) and RL weight sync via lock-free `PJRT_RawBuffer` aliases outside XLA (`tpu-sync-jax`, `tpu-sync-torch`; up to 223 GB/s PCIe Gen5, >90% KV transfer latency cut).
 
-### 3.3 Python-Free Unary & Edge: XSE (`xla-saved-model`), Direct PJRT, LiteRT `2.5+` (`ML Drift`) & IREE
+### 3.3 Python-Free Server, Desktop & Edge Tradeoffs: XSE vs. Direct PJRT vs. IREE vs. LiteRT
 
-- **XLA Serving Engine (`XSE`, `openxla/xla-serving`, Nov 2026; evolved from NSE)**: Pairs **`xla-saved-model`** (`import xla_saved_model`, `xsm-cli`, `xla_saved_model_runner` -- **StableHLO** + **TensorStore**, evolved from `orbax.export`) with prebuilt Python-free C++ PJRT containers (`us-docker.pkg.dev/xla-serving-engine/xla-serving/*`) offering dynamic batching, warmup, AOT compile, and `CompositeProcessor`.
-- **Direct PJRT C API (`pjrt_c_api.h`) in C++ / Rust / Go**: `dlopen` plugin -> `GetPjRtApi()` -> load AOT `executable.pjrt` (`PJRT_Executable_DeserializeAndLoad`) or compile StableHLO (`PJRT_Client_Compile`). Pass explicit `preallocate=false` / `memory_fraction` options to `PJRT_Client_Create` (`XLA_PYTHON_CLIENT_PREALLOCATE` is Python-only), validate `.safetensors` / header byte sizes with checked 64-bit arithmetic **before** `dlopen`ing GPU/TPU plugins (enabling plugin-free CPU CI tests), keep domain math in StableHLO or a pure core module (`J-FFI-BOUNDARY`), and verify 3-way export parity (`J-INVARIANT-TESTS`).
-- **Edge & Cross-Backend**: Use **Qwix ODML (`OdmlQatProvider` -> `OdmlConversionProvider`) + `ai_edge_jax.convert`** -> **LiteRT `2.5+` / LiteRT-LM**, backed by **`ML Drift`** (`google-ai-edge/ml-drift`, open-source cross-platform GPU engine replacing legacy TFLite GPU delegates across OpenGL ES/OpenCL/Metal/WebGPU, plus **Google AI Edge Portal** for scalable on-device LLM benchmarking), or **`iree-compile`** -> `.vmfb` + `iree-runtime` for Vulkan/Metal/RISC-V.
+Never default blindly to `Direct PJRT + LiteRT`; weigh runtime footprint, hardware targets, and StableHLO operator coverage across all four options:
+- **XLA Serving Engine (`XSE`, `openxla/xla-serving` + `xla-saved-model`)**:
+  - *Pros*: Prebuilt C++ PJRT server with dynamic batching, warmup, AOT compile, TensorStore/OCDBT weights, `CompositeProcessor`, and multi-host TPU/GPU support. *Cons*: Heavy container footprint; not an embeddable client/edge library; static/short-step graphs rather than paged-KV LLM serving (`0.0.13` test extra pins `jax<0.12.2`).
+- **Direct PJRT C API (`pjrt_c_api.h` in C++/Rust/Go/C#/Swift/Zig)**:
+  - *Pros*: Exact XLA parity with `jax.jit` across Cloud TPU, CUDA, ROCm, and CPU; preserves matching-platform `jaxlib`/Pallas/FFI custom calls; fast startup via AOT `.pjrt` or SKU-portable `PJRT_Client_Compile`. *Cons*: Bundles **100s of MB to multi-GB** PJRT/CUDA `.so` plugins (unsuitable for lightweight end-user PC/client downloads); no mobile NPU or consumer Vulkan/Metal GPU backend; requires explicit `PJRT_Client_Create` `preallocate=false` (`must`) and pre-`dlopen` / `--check-artifacts` header validation (`should`).
+- **IREE (`iree-compile` -> `.vmfb` / static C lib + `iree-runtime` C API)**:
+  - *Pros*: **Compiler-free pure-C runtime (sub-MB to a few MB)** -- orders of magnitude smaller than PJRT plugins; **MLIR/StableHLO-native** (cleanly compiles `lax.scan`/`while_loop`, FFT/STFT audio, dynamic shapes, and SciML `Diffrax` graphs that often fail `.tflite` conversion); **cross-vendor GPU & OS portability without CUDA** (`vulkan-spirv`, `metal-spirv`, AMD `rocm`/HIP, `cuda`, `llvm-cpu`, WebAssembly); supports `dlopen`-free static `.o`/`.a` or `EmitC` linking. *Cons*: No Cloud TPU backend; rejects opaque `jaxlib`/Pallas custom calls unless decomposed to pure StableHLO; lacks turnkey smartphone SoC NPU delegates compared to LiteRT; requires per-target `.vmfb` AOT builds.
+- **LiteRT `2.5+` / LiteRT-LM (`ML Drift` + Qwix ODML + `ai_edge_jax`)**:
+  - *Pros*: Best turnkey mobile/browser ecosystem -- **`ML Drift`** unified GPU engine (OpenGL ES/OpenCL/Metal/WebGPU), smartphone vendor NPU delegates (Qualcomm, MediaTek, Google Tensor, Core ML), XNNPACK CPU, `LiteRT-LM` on-device LLM orchestration, Qwix `OdmlQatProvider` INT4/INT8 fusion, and **Google AI Edge Portal** device-farm benchmarking. *Cons*: `.tflite` FlatBuffer lowering bottleneck (`ai_edge_jax.convert` can fail on FFT/STFT, complex `scan`/`while_loop`, or SciML ops); no TPU/multi-GPU server support; heavier than IREE for standalone desktop Vulkan/ROCm or static-linked bare-metal binaries.
 
 ## 4. Post-Transformers-v5 Interop Quick-Starts
 
@@ -110,7 +116,7 @@ Verify converted PyTorch/Safetensors weights with golden-batch parity (`max_abs_
 - **Linear / Dense**: PyTorch `(out, in)` vs. Flax NNX `(in, out)` -- **transpose `.T`**.
 - **Convolutions**: PyTorch `NCHW` `(C_out, C_in, kH, kW)` vs. JAX/Flax `NHWC` `(kH, kW, C_in, C_out)` -- **transpose `(2, 3, 1, 0)`**.
 - **Attention, RoPE & Real-Time Streaming**: Check fused `qkv_proj`, GQA order, split-half vs. interleaved RoPE, and RMSNorm `+1` offset; for **batch=1 continuous video/world-model streaming**, use **Ulysses context parallelism**, **native BF16** (avoiding cross-chunk FP8 drift), and **persistent XLA compilation caching**.
-- **Python-Free Boundary, Hardening & 3-Way Parity (`J-FFI-BOUNDARY`, `J-INVARIANT-TESTS`, `J-SINGLE-PATH`)**: Confine Direct PJRT / native glue to buffer/status marshaling; guard native `.safetensors` headers with checked 64-bit byte-length checks and `PJRT_Client_Create` `preallocate=false`; expose plugin-free validation/host-helper tests for CPU CI; verify 3-way `jax.jit` <-> `jax.export` <-> native runtime parity; and delete redundant PyTorch wrappers once ported (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
+- **Python-Free Boundary, Hardening & 3-Way Parity (`J-FFI-BOUNDARY`, `J-INVARIANT-TESTS`, `J-SINGLE-PATH`)**: Confine Direct PJRT / native glue to buffer/status marshaling; **must** guard native `.safetensors` headers with checked 64-bit byte-length checks, pass `PJRT_Client_Create` `preallocate=false`, and exercise every adversarial/golden test fixture against the parser; **should** parse manifests/headers before `dlopen` (or expose `--check-artifacts` + pure-core host-helper unit tests for CPU CI), verify 3-way `jax.jit` <-> `jax.export` <-> native runtime parity, and delete redundant PyTorch wrappers once ported (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
 - **Retire Legacy Tooling**: Never deploy JetStream, `jax2tf -> TF Serving`, or deprecated `torch_xla`; never call `FlaxAutoModel` under `transformers>=5.0`; and never use deprecated `jax.experimental.export`.
 
 ## 6. Deep-Dive Reference Guides

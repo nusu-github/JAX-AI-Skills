@@ -45,10 +45,24 @@ CONFIG_EXTENSIONS = frozenset(
     {".yaml", ".yml", ".toml", ".json", ".cfg", ".ini", ".env", ".sh"}
 )
 
-NATIVE_MANIFEST_NAMES = frozenset({"cmakelists.txt", "go.mod"})
+NATIVE_MANIFEST_NAMES = frozenset(
+    {"cmakelists.txt", "go.mod", "build.bazel", "build"}
+)
+NATIVE_SOURCE_EXTENSIONS = frozenset(
+    {".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".rs", ".go"}
+)
 PYTEST_CONFIG_NAMES = frozenset({"pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"})
 
 SEVERITY_ORDER = {"error": 3, "warning": 2, "info": 1}
+
+IDIOM_006_ARRAY_RECOMMENDATION = (
+    "Unconditional per-batch host array materialization (np.asarray/np.array) on a "
+    "@jit return value inside a loop forces a synchronous D2H copy and stalls async "
+    "device dispatch every step (J-ASYNC-HOTPATH). Keep arrays on device during "
+    "training; for offline evaluation/extraction, consider 1-step async prefetch "
+    "(dispatching batch t+1 before jax.device_get on batch t) or on-device Top-K/NMS "
+    "reduction before D2H transfer."
+)
 
 RULE_RECOMMENDATIONS = {
     "DEPS-001": (
@@ -181,9 +195,10 @@ RULE_RECOMMENDATIONS = {
         "jax.random.split."
     ),
     "IDIOM-003": (
-        "@jaxtyped is placed above @jit, triggering runtime shape checks on every call "
-        "(J-STRONG-TYPES). Place @jax.jit outermost above @jaxtyped so shape checks "
-        "execute once at trace time with zero runtime overhead."
+        "@jaxtyped or @chex.assert_max_traces is placed above @jit (J-STRONG-TYPES, "
+        "J-INVARIANT-TESTS). Place @jax.jit outermost above @jaxtyped (so shape checks "
+        "run once at trace time) and outermost above @chex.assert_max_traces(n=1) (so "
+        "XLA traces rather than Python calls are counted)."
     ),
     "IDIOM-004": (
         "from __future__ import annotations stringifies annotations and breaks "
@@ -198,8 +213,8 @@ RULE_RECOMMENDATIONS = {
         "J-SINGLE-PATH). Hoist the @jit function to module top-level."
     ),
     "IDIOM-006": (
-        "Unconditional per-step host scalar/array conversion (float/int/.item()/np.asarray) "
-        "on a @jit return value inside a loop forces a D2H copy and stalls async device "
+        "Unconditional per-step host scalar conversion (float/int/bool/.item()) on a "
+        "@jit return value inside a loop forces a D2H sync and stalls async device "
         "dispatch every iteration (J-ASYNC-HOTPATH). Guard host reads behind a "
         "log_interval_steps cadence check or accumulate metrics on device."
     ),
@@ -221,6 +236,24 @@ RULE_RECOMMENDATIONS = {
         "`pytest` runs to degenerate silently to 1 CPU device (J-INVARIANT-TESTS, "
         'J-SANS-IO-STEP). Set `jax.config.update("jax_num_cpu_devices", 8)` at the top '
         "of `tests/conftest.py` and assert `jax.device_count() > 1`."
+    ),
+    "IDIOM-010": (
+        "Float-typed or float-default parameter included in @jit static_argnames / "
+        "static_argnums forces XLA recompilation on every distinct float value "
+        "(J-JAX-SHAPED). Keep only shape- or branch-determining arguments (int, bool, "
+        "str, Callable) static and pass float thresholds/weights as traced scalars."
+    ),
+    "IDIOM-011": (
+        "Grain `MapDataset.batch(...).to_iter_dataset(...)` batches before iterator "
+        "conversion, making `DatasetIterator` checkpoint offsets incompatible with "
+        "`.to_iter_dataset(...).batch(...)` branches across worker/thread modes "
+        "(J-SANS-IO-STEP). Convert via `.to_iter_dataset(...).batch(...)` uniformly."
+    ),
+    "IDIOM-012": (
+        "`[tool.ruff.lint]` configuration conflicts with `jaxtyping` annotations "
+        "(J-STRONG-TYPES). Never enable Ruff `FA` (`flake8-future-annotations`, which "
+        "injects `from __future__ import annotations`), and include `\"F722\"` in "
+        "`[tool.ruff.lint] ignore` (e.g., `ignore = [\"F722\", \"E731\", \"E741\"]`)."
     ),
 }
 
@@ -320,7 +353,7 @@ class Finding:
 
 @dataclass
 class _ProjectTypingTracker:
-    """Tracks repository-level jaxtyping activation and multi-CPU sharding test setup."""
+    """Tracks repository-level jaxtyping activation, Ruff lint rules, and CPU test setup."""
 
     jaxtyping_anchor: tuple[str, int, str] | None = None
     has_package_wide_hook: bool = False
@@ -329,6 +362,7 @@ class _ProjectTypingTracker:
     future_annotations_files: list[tuple[str, int]] = field(default_factory=list)
     sharding_test_anchor: tuple[str, int, str] | None = None
     has_virtual_cpu_config: bool = False
+    ruff_config_info: tuple[str, int, set[str], set[str], bool] | None = None
 
     def record_jaxtyping(self, rel_file: str, line_no: int, match: str) -> None:
         if self.jaxtyping_anchor is None:
@@ -368,16 +402,42 @@ def extract_pkg_name(spec: str) -> str | None:
 
 
 def find_line_for_package(lines: list[str], pkg_variants: Iterable[str]) -> int:
-    """Find 1-based line number matching a package token in a file."""
-    patterns = [
-        re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(variant)}(?![A-Za-z0-9_-])", re.I)
-        for variant in pkg_variants
-    ]
+    """Find 1-based line number matching a dependency package token in a file."""
+    variants = list(pkg_variants)
+    strict_patterns: list[re.Pattern[str]] = []
+    fallback_patterns: list[re.Pattern[str]] = []
+    for variant in variants:
+        esc = re.escape(variant)
+        strict_patterns.append(
+            re.compile(
+                rf"""["']\s*{esc}(?:\s*\[[^\]]*\])?\s*(?:[~=!<>@;\s]|["'])""",
+                re.I,
+            )
+        )
+        strict_patterns.append(
+            re.compile(
+                rf"""^\s*["']?{esc}(?:\s*\[[^\]]*\])?["']?\s*(?:=|(?:[~=!<>@;].*)?(?:#.*)?$)""",
+                re.I,
+            )
+        )
+        fallback_patterns.append(
+            re.compile(rf"(?<![A-Za-z0-9_-]){esc}(?![A-Za-z0-9_-])", re.I)
+        )
+
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
-        if stripped.startswith("#"):
+        if not stripped or stripped.startswith("#"):
             continue
-        for pat in patterns:
+        code_part = line.split("#", 1)[0]
+        for pat in strict_patterns:
+            if pat.search(code_part):
+                return idx
+
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for pat in fallback_patterns:
             if pat.search(line):
                 return idx
     return 1
@@ -638,6 +698,57 @@ def audit_pyproject_toml(
         for tool_sig in ("pyrefly", "ruff", "ty"):
             if tool_sig in tool:
                 modern_signals.add(tool_sig)
+        ruff_tbl = tool.get("ruff")
+        if (
+            typing_tracker is not None
+            and typing_tracker.ruff_config_info is None
+            and isinstance(ruff_tbl, dict)
+        ):
+            lint_tbl = ruff_tbl.get("lint")
+            lint_dict = lint_tbl if isinstance(lint_tbl, dict) else {}
+            selected: set[str] = set()
+            ignored: set[str] = set()
+            has_explicit_select = "select" in lint_dict or "select" in ruff_tbl
+            for tbl_src in (ruff_tbl, lint_dict):
+                for sel_key in ("select", "extend-select"):
+                    vals = tbl_src.get(sel_key)
+                    if isinstance(vals, list):
+                        selected.update(
+                            str(v).strip().upper()
+                            for v in vals
+                            if isinstance(v, str) and v.strip()
+                        )
+                for ign_key in ("ignore", "extend-ignore"):
+                    vals = tbl_src.get(ign_key)
+                    if isinstance(vals, list):
+                        ignored.update(
+                            str(v).strip().upper()
+                            for v in vals
+                            if isinstance(v, str) and v.strip()
+                        )
+            ruff_line = 1
+            for pat in (
+                re.compile(r"^\s*\[tool\.ruff\.lint\]", re.I),
+                re.compile(r"^\s*\[tool\.ruff(?:\.|\])", re.I),
+            ):
+                found_ln = next(
+                    (
+                        idx
+                        for idx, raw_ln in enumerate(lines, start=1)
+                        if pat.search(raw_ln)
+                    ),
+                    0,
+                )
+                if found_ln:
+                    ruff_line = found_ln
+                    break
+            typing_tracker.ruff_config_info = (
+                rel_file,
+                ruff_line,
+                selected,
+                ignored,
+                has_explicit_select,
+            )
         poetry = tool.get("poetry")
         if isinstance(poetry, dict):
             for key in ("dependencies", "dev-dependencies"):
@@ -800,14 +911,16 @@ def _check_canonical_symbol(
         modern_signals.add("equinox")
     elif symbol == "optax" or symbol.startswith("optax."):
         modern_signals.add("optax")
-    elif symbol in {
-        "orbax.checkpoint.v1",
-        "orbax.checkpoint.experimental.v1",
-    } or symbol.startswith(
-        ("orbax.checkpoint.v1.", "orbax.checkpoint.experimental.v1.")
+    elif symbol == "orbax.checkpoint.v1" or symbol.startswith(
+        "orbax.checkpoint.v1."
     ):
         modern_signals.add("orbax")
         modern_signals.add("orbax.checkpoint.v1")
+    elif symbol == "orbax.checkpoint.experimental.v1" or symbol.startswith(
+        "orbax.checkpoint.experimental.v1."
+    ):
+        modern_signals.add("orbax")
+        modern_signals.add("orbax.checkpoint.experimental.v1")
     elif symbol == "orbax" or symbol.startswith("orbax."):
         modern_signals.add("orbax")
     elif symbol == "grain" or symbol.startswith("grain."):
@@ -1308,6 +1421,110 @@ def _is_jaxtyped_decorator(dec: ast.AST, aliases: dict[str, str]) -> bool:
     return False
 
 
+def _is_assert_max_traces_decorator(dec: ast.AST, aliases: dict[str, str]) -> bool:
+    """Return True for @chex.assert_max_traces(...) or @assert_max_traces(...)."""
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    resolved = _resolve_attr_chain(target, aliases)
+    if resolved is not None:
+        return resolved == "chex.assert_max_traces"
+    if isinstance(target, ast.Name) and target.id == "assert_max_traces":
+        return True
+    if (
+        isinstance(target, ast.Attribute)
+        and target.attr == "assert_max_traces"
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "chex"
+    ):
+        return True
+    return False
+
+
+def _extract_jit_static_specs(dec: ast.AST) -> tuple[list[str], list[int]]:
+    """Extract literal static_argnames and static_argnums from a @jit / partial(jit) Call."""
+    if not isinstance(dec, ast.Call):
+        return [], []
+    names: list[str] = []
+    nums: list[int] = []
+    for kw in dec.keywords:
+        if kw.arg == "static_argnames":
+            val = kw.value
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                names.append(val.value)
+            elif isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+                for elt in val.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        names.append(elt.value)
+        elif kw.arg == "static_argnums":
+            val = kw.value
+            if (
+                isinstance(val, ast.Constant)
+                and isinstance(val.value, int)
+                and not isinstance(val.value, bool)
+            ):
+                nums.append(val.value)
+            elif isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+                for elt in val.elts:
+                    if (
+                        isinstance(elt, ast.Constant)
+                        and isinstance(elt.value, int)
+                        and not isinstance(elt.value, bool)
+                    ):
+                        nums.append(elt.value)
+    return names, nums
+
+
+def _annotation_is_scalar_float(
+    ann: ast.AST | None, aliases: dict[str, str]
+) -> bool:
+    """Return True if annotation is `float`, `Optional[float]`, or `float | None`."""
+    if ann is None:
+        return False
+
+    def _is_direct_float(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and node.id == "float":
+            return aliases.get("float", "builtins.float") == "builtins.float"
+        if isinstance(node, ast.Constant) and node.value == "float":
+            return True
+        resolved = _resolve_attr_chain(node, aliases)
+        return resolved == "builtins.float"
+
+    def _is_none_node(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Constant) and node.value is None) or (
+            isinstance(node, ast.Name) and node.id == "None"
+        )
+
+    if _is_direct_float(ann):
+        return True
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return (_is_direct_float(ann.left) and _is_none_node(ann.right)) or (
+            _is_none_node(ann.left) and _is_direct_float(ann.right)
+        )
+    if isinstance(ann, ast.Subscript):
+        base_res = _resolve_attr_chain(ann.value, aliases)
+        is_opt = base_res == "typing.Optional" or (
+            isinstance(ann.value, ast.Name) and ann.value.id == "Optional"
+        )
+        if is_opt and _is_direct_float(ann.slice):
+            return True
+    return False
+
+
+def _default_is_float_literal(default: ast.AST | None) -> bool:
+    """Return True if default expression is a float literal such as 0.25 or -1.0."""
+    if default is None:
+        return False
+    if isinstance(default, ast.Constant) and isinstance(default.value, float):
+        return True
+    if (
+        isinstance(default, ast.UnaryOp)
+        and isinstance(default.op, (ast.UAdd, ast.USub))
+        and isinstance(default.operand, ast.Constant)
+        and isinstance(default.operand.value, float)
+    ):
+        return True
+    return False
+
+
 def _iter_jit_scope_nodes(
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> Iterable[ast.AST]:
@@ -1331,7 +1548,7 @@ def _check_jit_idioms(
     rel_file: str,
     findings: list[Finding],
 ) -> None:
-    """Check IDIOM-001..003 on @jit-decorated functions."""
+    """Check IDIOM-001..003 and IDIOM-010 on @jit-decorated functions."""
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -1343,7 +1560,7 @@ def _check_jit_idioms(
         if not jit_indices:
             continue
 
-        # IDIOM-003: @jaxtyped placed above @jit in decorator_list
+        # IDIOM-003: @jaxtyped or @chex.assert_max_traces placed above @jit
         jaxtyped_indices = [
             idx
             for idx, dec in enumerate(node.decorator_list)
@@ -1368,6 +1585,82 @@ def _check_jit_idioms(
                         line=jt_dec.lineno,
                         match=match_text,
                         recommendation=RULE_RECOMMENDATIONS["IDIOM-003"],
+                    )
+                )
+
+        amt_indices = [
+            idx
+            for idx, dec in enumerate(node.decorator_list)
+            if _is_assert_max_traces_decorator(dec, aliases)
+        ]
+        if amt_indices:
+            first_amt = amt_indices[0]
+            later_jits_amt = [idx for idx in jit_indices if idx > first_amt]
+            if later_jits_amt:
+                amt_dec = node.decorator_list[first_amt]
+                jit_dec = node.decorator_list[later_jits_amt[0]]
+                amt_src = (
+                    ast.unparse(amt_dec)
+                    if hasattr(ast, "unparse")
+                    else "chex.assert_max_traces"
+                )
+                jit_src = ast.unparse(jit_dec) if hasattr(ast, "unparse") else "jit"
+                match_text = f"@{amt_src} above @{jit_src}"
+                if len(match_text) > 120:
+                    match_text = match_text[:117] + "..."
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-003",
+                        severity="warning",
+                        file=rel_file,
+                        line=amt_dec.lineno,
+                        match=match_text,
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-003"],
+                    )
+                )
+
+        # IDIOM-010: float-typed or float-default arguments marked static in @jit
+        pos_args = [*node.args.posonlyargs, *node.args.args]
+        pad_n = max(0, len(pos_args) - len(node.args.defaults))
+        pos_defaults: list[ast.AST | None] = [None] * pad_n + list(node.args.defaults)
+        param_specs: dict[str, tuple[ast.AST | None, ast.AST | None]] = {}
+        for arg_node, def_node in zip(pos_args, pos_defaults):
+            param_specs[arg_node.arg] = (arg_node.annotation, def_node)
+        for arg_node, def_node in zip(node.args.kwonlyargs, node.args.kw_defaults):
+            param_specs[arg_node.arg] = (arg_node.annotation, def_node)
+
+        for jit_idx in jit_indices:
+            jit_dec = node.decorator_list[jit_idx]
+            st_names, st_nums = _extract_jit_static_specs(jit_dec)
+            candidate_names: list[str] = []
+            for num in st_nums:
+                if 0 <= num < len(pos_args):
+                    pname = pos_args[num].arg
+                    if pname not in candidate_names:
+                        candidate_names.append(pname)
+            for sname in st_names:
+                if sname not in candidate_names:
+                    candidate_names.append(sname)
+
+            bad_float_statics = [
+                pname
+                for pname in candidate_names
+                if pname in param_specs
+                and (
+                    _annotation_is_scalar_float(param_specs[pname][0], aliases)
+                    or _default_is_float_literal(param_specs[pname][1])
+                )
+            ]
+            if bad_float_statics:
+                joined = ", ".join(bad_float_statics)
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-010",
+                        severity="warning",
+                        file=rel_file,
+                        line=jit_dec.lineno,
+                        match=f"static float arg(s) in def {node.name}: {joined}",
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-010"],
                     )
                 )
 
@@ -1684,29 +1977,31 @@ def _check_loop_host_syncs(
             return _call_is_known_jit(cur)
         return False
 
-    def _is_host_conversion_call(call_node: ast.Call, jit_vars: set[str]) -> bool:
+    def _classify_host_conversion_call(
+        call_node: ast.Call, jit_vars: set[str]
+    ) -> str | None:
         if (
             isinstance(call_node.func, ast.Name)
             and call_node.func.id in {"float", "int", "bool"}
             and bool(call_node.args)
             and _expr_uses_jit_output(call_node.args[0], jit_vars)
         ):
-            return True
+            return "scalar"
         if (
             isinstance(call_node.func, ast.Attribute)
             and call_node.func.attr == "item"
             and not call_node.args
             and _expr_uses_jit_output(call_node.func.value, jit_vars)
         ):
-            return True
+            return "scalar"
         resolved = _resolve_attr_chain(call_node.func, aliases)
         if (
             resolved in {"numpy.asarray", "numpy.array"}
             and bool(call_node.args)
             and _expr_uses_jit_output(call_node.args[0], jit_vars)
         ):
-            return True
-        return False
+            return "array"
+        return None
 
     scopes: list[list[ast.stmt]] = []
     if isinstance(tree, ast.Module):
@@ -1732,28 +2027,21 @@ def _check_loop_host_syncs(
             ):
                 visited_loops.add(id(cur))
                 jit_vars: set[str] = set()
+                loop_hits: list[tuple[int, str, str]] = []
                 for stmt in _iter_unconditional_loop_stmts(cur.body):
                     converted_in_stmt = False
                     for call in _iter_unconditional_expr_calls(stmt):
-                        if _is_host_conversion_call(call, jit_vars):
+                        conv_kind = _classify_host_conversion_call(call, jit_vars)
+                        if conv_kind is not None:
                             converted_in_stmt = True
                             call_src = (
                                 ast.unparse(call)
                                 if hasattr(ast, "unparse")
                                 else "host conversion in loop"
                             )
-                            if len(call_src) > 120:
-                                call_src = call_src[:117] + "..."
-                            findings.append(
-                                Finding(
-                                    rule_id="IDIOM-006",
-                                    severity="info",
-                                    file=rel_file,
-                                    line=call.lineno,
-                                    match=call_src,
-                                    recommendation=RULE_RECOMMENDATIONS["IDIOM-006"],
-                                )
-                            )
+                            if len(call_src) > 100:
+                                call_src = call_src[:97] + "..."
+                            loop_hits.append((call.lineno, call_src, conv_kind))
                     assigned: set[str] = set()
                     rhs: ast.AST | None = None
                     if isinstance(stmt, ast.Assign):
@@ -1772,6 +2060,31 @@ def _check_loop_host_syncs(
                             jit_vars.update(assigned)
                         else:
                             jit_vars.difference_update(assigned)
+
+                if loop_hits:
+                    first_line, first_src, _ = loop_hits[0]
+                    extra = len(loop_hits) - 1
+                    match_str = (
+                        f"{first_src} (+{extra} more in loop)"
+                        if extra > 0
+                        else first_src
+                    )
+                    has_scalar = any(kind == "scalar" for _, _, kind in loop_hits)
+                    rec = (
+                        RULE_RECOMMENDATIONS["IDIOM-006"]
+                        if has_scalar
+                        else IDIOM_006_ARRAY_RECOMMENDATION
+                    )
+                    findings.append(
+                        Finding(
+                            rule_id="IDIOM-006",
+                            severity="info",
+                            file=rel_file,
+                            line=first_line,
+                            match=match_str,
+                            recommendation=rec,
+                        )
+                    )
             for child in reversed(list(ast.iter_child_nodes(cur))):
                 if not isinstance(
                     child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -1816,18 +2129,29 @@ def _is_sharding_test_symbol(symbol: str) -> bool:
 
 
 def _scan_native_runtime_signals_text(text: str, modern_signals: set[str]) -> None:
-    """Populate zero-noise modern_signals from native/config manifests."""
+    """Populate zero-noise modern_signals from native sources and build manifests."""
     pjrt_re = re.compile(
-        r"\b(?:pjrt_c_api|GetPjRtApi|PJRT_Client_Create|gopjrt)\b"
+        r"(?:\bpjrt_c_api(?:\.h)?\b|xla/pjrt/c[:/]|\bPJRT_INCLUDE_DIR\b|"
+        r"\bGetPjRtApi\b|\bPJRT_Client_Create\b|\bgopjrt\b|\bpjrt-rs\b|\bpjrt_rs\b)"
     )
-    iree_re = re.compile(r"\b(?:iree-compile|iree-runtime|iree_vm|iree/runtime)\b")
+    iree_re = re.compile(
+        r"(?:\biree-compile\b|\biree-runtime\b|\biree_vm\b|iree/runtime[:/])"
+    )
     litert_re = re.compile(
-        r"\b(?:ai-edge-litert|ai_edge_litert|litert_lm|ml_drift|ml-drift)\b",
+        r"(?:\bai-edge-litert\b|\bai_edge_litert\b|\blitert_lm\b|\bml_drift\b|"
+        r"\bml-drift\b|litert/cc[:/])",
         re.I,
     )
     for raw in text.splitlines():
         stripped = raw.strip()
-        if not stripped or stripped.startswith(("#", "//")):
+        if (
+            not stripped
+            or stripped.startswith("//")
+            or (
+                stripped.startswith("#")
+                and not stripped.startswith(("#include", "#define"))
+            )
+        ):
             continue
         if pjrt_re.search(stripped):
             modern_signals.add("pjrt_c_api")
@@ -1838,9 +2162,11 @@ def _scan_native_runtime_signals_text(text: str, modern_signals: set[str]) -> No
 
 
 def audit_native_runtime_manifest(path: Path, modern_signals: set[str]) -> None:
-    """Record native Python-free runtime signals from CMakeLists.txt or go.mod."""
+    """Record native Python-free runtime signals from C++/Rust/Go/Bazel/CMake files."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(262144)
+        text = raw_bytes.decode("utf-8", errors="replace")
     except OSError:
         return
     _scan_native_runtime_signals_text(text, modern_signals)
@@ -2373,6 +2699,47 @@ def audit_python_file(
     _check_loop_host_syncs(
         tree, aliases, known_jit_funcs or set(), rel_file, findings
     )
+    _check_grain_batch_order(tree, aliases, rel_file, findings)
+
+
+def _check_grain_batch_order(
+    tree: ast.AST,
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Check IDIOM-011: Grain `.batch(...).to_iter_dataset(...)` inverted chain."""
+    if not any(
+        val == "grain" or val.startswith("grain.") for val in aliases.values()
+    ):
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "to_iter_dataset"
+            and isinstance(node.func.value, ast.Call)
+            and isinstance(node.func.value.func, ast.Attribute)
+            and node.func.value.func.attr == "batch"
+        ):
+            call_src = (
+                ast.unparse(node)
+                if hasattr(ast, "unparse")
+                else "*.batch(...).to_iter_dataset(...)"
+            )
+            if len(call_src) > 120:
+                call_src = call_src[:117] + "..."
+            findings.append(
+                Finding(
+                    rule_id="IDIOM-011",
+                    severity="info",
+                    file=rel_file,
+                    line=node.lineno,
+                    match=call_src,
+                    recommendation=RULE_RECOMMENDATIONS["IDIOM-011"],
+                )
+            )
 
 
 def audit_config_flags(
@@ -2445,15 +2812,16 @@ def _is_requirements_file(path: Path) -> bool:
 
 def _should_scan_file(path: Path) -> bool:
     name = path.name.lower()
-    if path.suffix.lower() == ".py":
+    suffix = path.suffix.lower()
+    if suffix == ".py":
         return True
     if name in {"pyproject.toml", "setup.cfg", "setup.py"} or _is_requirements_file(
         path
     ):
         return True
-    if name in NATIVE_MANIFEST_NAMES:
+    if name in NATIVE_MANIFEST_NAMES or suffix in NATIVE_SOURCE_EXTENSIONS:
         return True
-    if path.suffix.lower() in CONFIG_EXTENSIONS:
+    if suffix in CONFIG_EXTENSIONS:
         return True
     return False
 
@@ -2507,7 +2875,7 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
             audit_setup_py(
                 fpath, rel_file, findings, modern_signals, typing_tracker
             )
-        elif name in NATIVE_MANIFEST_NAMES:
+        elif name in NATIVE_MANIFEST_NAMES or suffix in NATIVE_SOURCE_EXTENSIONS:
             audit_native_runtime_manifest(fpath, modern_signals)
 
         if suffix == ".py":
@@ -2597,6 +2965,50 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
                     recommendation=RULE_RECOMMENDATIONS["IDIOM-009"],
                 )
             )
+
+        if (
+            typing_tracker.jaxtyping_anchor is not None
+            and typing_tracker.ruff_config_info is not None
+        ):
+            (
+                rf_file,
+                rf_line,
+                rf_selected,
+                rf_ignored,
+                rf_explicit_select,
+            ) = typing_tracker.ruff_config_info
+            fa_selected = any(
+                code == "FA" or code.startswith("FA") for code in rf_selected
+            ) or ("ALL" in rf_selected and "FA" not in rf_ignored)
+            if fa_selected and "FA" not in rf_ignored:
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-012",
+                        severity="warning",
+                        file=rf_file,
+                        line=rf_line,
+                        match="[tool.ruff.lint] enables FA (flake8-future-annotations) with jaxtyping",
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-012"],
+                    )
+                )
+            else:
+                f722_active = (not rf_explicit_select) or any(
+                    code in {"F", "F7", "F722", "ALL"} for code in rf_selected
+                )
+                f722_ignored = any(
+                    code in {"F", "F7", "F722"} for code in rf_ignored
+                )
+                if f722_active and not f722_ignored:
+                    findings.append(
+                        Finding(
+                            rule_id="IDIOM-012",
+                            severity="info",
+                            file=rf_file,
+                            line=rf_line,
+                            match='[tool.ruff.lint] missing "F722" in ignore for jaxtyping annotations',
+                            recommendation=RULE_RECOMMENDATIONS["IDIOM-012"],
+                        )
+                    )
 
     # Deduplicate findings by (rule_id, file, line) while preserving deterministic order
     seen: set[tuple[str, str, int]] = set()
