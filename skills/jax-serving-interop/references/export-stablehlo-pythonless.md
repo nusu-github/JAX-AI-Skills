@@ -86,10 +86,11 @@ While the underlying **StableHLO opset** guarantees **5yr backward / 2yr forward
 
 Removing the Python interpreter eliminates GIL contention, startup overhead, and runtime packaging bloat for production services and standalone binaries.
 
-### 3.1 XLA Serving Engine (`XSE`, `openxla/xla-serving`)
+### 3.1 XLA Serving Engine (`XSE`, `openxla/xla-serving`) & `xla-saved-model`
 
 Open-sourced by Google in **November 2026** (externalizing and evolving **Neptune Serving Engine / NSE**), **XLA Serving Engine (XSE)** is an all-purpose **C++ inference runtime and packaging toolkit** for the OpenXLA ecosystem:
-- **Pipeline**: Author/train in Python (JAX, Flax NNX, Keras 3, or `torchax`) -> package model graph (**StableHLO** via `xla-saved-model` / Orbax Serialization), weights (**TensorStore** / OCDBT), serving config, and optional pre/post-processors (`CompositeProcessor`) -> serve via prebuilt **C++ XSE container binaries** over **PJRT** on CPU, GPU, or Cloud TPU.
+- **Pipeline**: Author/train in Python (JAX, Flax NNX, Keras 3, or `torchax`) -> package model graph (**StableHLO** via **`pip install xla-saved-model`**, `import xla_saved_model`, evolved from `orbax.export`), weights (**TensorStore** / OCDBT), serving config (`xla_saved_model.ServingConfig`), and optional pre/post-processors (`CompositeProcessor`) -> inspect/smoke-test locally with `xsm-cli` / `xla_saved_model_runner` -> serve via prebuilt **C++ XSE container binaries** (`us-docker.pkg.dev/xla-serving-engine/xla-serving/*`) over **PJRT** on CPU, GPU, or Cloud TPU.
+- **Packaging Note (`0.0.13`)**: `xla-saved-model 0.0.13` currently pins `jax<0.12.2` in its optional test dependency constraints; check package pins when running `xla-saved-model` in a `jax==0.12.2` export environment.
 - **Capabilities**: Dynamic request batching, model warmup, ahead-of-time (AOT) compilation, host pre/post-processing, multi-version model management, and single/multi-host TPU/GPU execution.
 - **Best-Fit Scope**: High-QPS recommenders/ranking models, vision/multimodal encoders, diffusion (`MaxDiffusion`), image super-resolution, and fixed short-step decoders. *(For long-context autoregressive LLMs with paged KV caches, use **vLLM-JAX** or **SGLang-JAX**.)*
 
@@ -100,8 +101,8 @@ When embedding JAX models directly inside an existing **C++, Rust, or Go** binar
 1. **Load PJRT Plugin**: `dlopen("xla_cuda_plugin.so")` (or CPU / ROCm / `libtpu.so` plugin) and resolve `GetPjRtApi()`.
 2. **Initialize Client**: Call `PJRT_Client_Create` to bind target devices.
 3. **Load Program (Two Strategies)**:
-   - **Strategy A — AOT `executable.pjrt` (`PJRT_Executable_DeserializeAndLoad`)**: Export a pre-compiled `PJRT_Executable` binary alongside `metadata.json` (shapes, dtype, scale). Deserializes onto GPU/TPU in milliseconds with **zero runtime XLA compilation**, ideal for low-latency native CLIs/microservices pinned to a known target GPU/TPU SKU and plugin version.
-   - **Strategy B — Portable StableHLO (`PJRT_Client_Compile`)**: Feed `exported.mlir_module_serialized` (StableHLO bytecode) into `PJRT_Client_Compile` at startup (optionally caching the resulting `PJRT_Executable` locally). Portable across GPU architectures and driver/plugin updates while remaining 100% Python-free.
+   - **Strategy A -- AOT `executable.pjrt` (`PJRT_Executable_DeserializeAndLoad`)**: Export a pre-compiled `PJRT_Executable` binary alongside `metadata.json` (shapes, dtype, scale). Deserializes onto GPU/TPU in milliseconds with **zero runtime XLA compilation**, ideal for low-latency native CLIs/microservices pinned to a known target GPU/TPU SKU and plugin version.
+   - **Strategy B -- Portable StableHLO (`PJRT_Client_Compile`)**: Feed `exported.mlir_module_serialized` (StableHLO bytecode) into `PJRT_Client_Compile` at startup (optionally caching the resulting `PJRT_Executable` locally). Portable across GPU architectures and driver/plugin updates while remaining 100% Python-free.
 4. **Execute Zero-Copy / RAII Loops**: Transfer inputs via `PJRT_Client_BufferFromHostBuffer`, run `PJRT_LoadedExecutable_Execute` (preferring static tile/batch shapes + buffer reuse), and read results with `PJRT_Buffer_ToHostBuffer`.
 - **FFI Boundary Discipline (`J-FFI-BOUNDARY`)**: Keep domain, preprocessing, and numerical logic inside the exported StableHLO/JAX graph or a pure core C++/Rust/Go library; confine Direct PJRT C API glue strictly to plugin lifecycle, buffer/layout marshaling, and `PJRT_Error` status translation.
 - **Export Round-Trip Parity (`J-INVARIANT-TESTS`)**: Verify numerical parity (`allclose` / `max_abs_diff`) between eager/jitted JAX, `export.deserialize(...).call(...)`, and native binary outputs before deploying `.pjrt` or StableHLO artifacts (see [jax-engineering-principles.md](../../jax-advisor/references/jax-engineering-principles.md)).
@@ -111,9 +112,9 @@ When embedding JAX models directly inside an existing **C++, Rust, or Go** binar
 
 ## 4. Edge & On-Device Deployment
 
-### 4.1 Google LiteRT, LiteRT-LM & `ML Drift` (`google-ai-edge`)
+### 4.1 Google LiteRT `2.5+`, LiteRT-LM & `ML Drift` (`google-ai-edge`)
 
-**LiteRT** (the evolution of TensorFlow Lite) and **LiteRT-LM** (C++ orchestration for on-device LLMs managing KV caches, tokenization, and streaming) power Android, iOS, embedded Linux, MCUs, and Web (`LiteRT.js` WebGPU/WebGL) via XNNPACK CPU, GPU, Core ML, and vendor NPU delegates.
+**LiteRT** (`ai-edge-litert 2.5+`, the evolution of TensorFlow Lite) and **LiteRT-LM** (C++ orchestration for on-device LLMs managing KV caches, tokenization, and streaming) power Android, iOS, embedded Linux, MCUs, and Web (`LiteRT.js` WebGPU/WebGL) via XNNPACK CPU, GPU, Core ML, and vendor NPU delegates.
 
 - **`ML Drift` (`https://github.com/google-ai-edge/ml-drift`, Oct 2026)**: Open-source cross-platform on-device GPU compute engine inside **LiteRT** replacing legacy TFLite GPU delegate modules. Abstracts **OpenGL ES**, **OpenCL**, **Metal**, and **WebGPU** under one portable GPU backend with enhanced **5D tensor support** and higher on-device **GenAI** throughput.
 - **Google AI Edge Portal**: Managed benchmarking and debugging suite for testing on-device ML & LLM latency, memory, and numerical parity at scale across real mobile hardware targets before release.
@@ -122,7 +123,7 @@ When embedding JAX models directly inside an existing **C++, Rust, or Go** binar
 
 ### 4.2 IREE (`iree.dev`) for Vulkan, Metal & Embedded / RISC-V NPUs
 
-When deploying outside Google's XLA/LiteRT stack—such as **Vulkan**, **Apple Metal**, desktop/mobile **bare-metal CPUs**, or custom **RISC-V/embedded NPUs**—compile JAX's **StableHLO** output ahead-of-time with **IREE**:
+When deploying outside Google's XLA/LiteRT stack -- such as **Vulkan**, **Apple Metal**, desktop/mobile **bare-metal CPUs**, or custom **RISC-V/embedded NPUs** -- compile JAX's **StableHLO** output ahead-of-time with **IREE**:
 
 ```bash
 # 1. Export StableHLO bytecode or .mlir from jax.export (static or refined shapes)
@@ -145,6 +146,6 @@ iree-run-module --module=model_vulkan.vmfb --function=main --input="1x3x224x224x
 | **Server Non-LLM / High-QPS Microservice** | **XLA Serving Engine (`XSE` / NSE)** | `xla-saved-model` (StableHLO + TensorStore) | Full batching, warmup, multi-host TPU/GPU; zero Python GIL |
 | **Standalone C++ / Rust / Go Binary (Known GPU/TPU)** | **Direct PJRT C API (AOT)** | `executable.pjrt` + `metadata.json` | Fastest startup (ms), smallest runtime; tied to target HW/plugin |
 | **Standalone Native Binary (Multi-GPU Portability)** | **Direct PJRT C API (Compile + Cache)** | StableHLO bytecode (`jax.export`) | Hardware-portable across SKUs/drivers; first-run compile latency |
-| **Android / iOS / Vendor NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT / LiteRT-LM (`ML Drift`)** | Quantized `.tflite` | Best mobile GPU (`ML Drift`), NPU & XNNPACK coverage; benchmark via Google AI Edge Portal |
+| **Android / iOS / Vendor NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)** | Quantized `.tflite` | Best mobile GPU (`ML Drift`), NPU & XNNPACK coverage; benchmark via Google AI Edge Portal |
 | **Vulkan / Metal / Embedded / RISC-V** | **`jax.export` (StableHLO) -> `iree-compile`** | `.vmfb` + C `iree-runtime` | Tiny embedded C VM; works where XLA/PJRT plugins are unavailable |
-| **Autoregressive Long-Context LLMs** | **`vLLM-JAX` / `SGLang-JAX` (+ `llm-d 1.0` / `TPU Sync`)** | Safetensors / Orbax + Pallas KV | PagedAttention / Radix KV sharing & lock-free KV tiering beat static-graph engines |
+| **Autoregressive Long-Context LLMs** | **`vLLM-JAX` / `SGLang-JAX` (+ `llm-d 1.1` / `TPU Sync`)** | Safetensors / Orbax + Pallas KV | PagedAttention / Radix KV sharing & lock-free KV tiering beat static-graph engines |

@@ -7,16 +7,16 @@ Use low-level hardware-direct programming only after **XProf** or **`nsys-jax`**
 | Layer | Target Hardware | Authoring Model | Key Strength | AD & Multi-Device Composition |
 | :--- | :--- | :--- | :--- | :--- |
 | **`jax.pallas` (TPU)** | TPU TensorCore & SparseCore | Python `Ref` + `BlockSpec` + DMA | Explicit `VMEM`/`SMEM` pipelining + SparseCore irregular gather/scatter | `pl.kernel` + `jax.shard_map`; pair with `@jax.custom_vjp` |
-| **`jax.pallas` (GPU)** | NVIDIA Ampere/Hopper/Blackwell | Mosaic GPU / Triton | TMA async copies, warp specialization, 2CTA Blackwell MMA | Composes with `jax.jit` / `jax.shard_map` (Mosaic GPU APIs evolve fast) |
+| **`jax.pallas` (GPU)** | NVIDIA Ampere/Hopper/Blackwell | Mosaic GPU (`jax.pallas.mosaic_gpu`) | TMA async copies, warp specialization, 2CTA Blackwell MMA | Composes with `jax.jit` / `jax.shard_map` (Mosaic GPU APIs evolve fast) |
 | **Pallas Fuser** | TPU (`jax.pallas.fuser`) | `@fuser.fuse` / `@fuser.fusible` | Folds JAX prologues/epilogues into VMEM tiles with zero HBM round-trips | Forward fusion; wrap fwd+bwd in `@jax.custom_vjp` |
-| **NVIDIA CuTe DSL** | NVIDIA SM 8.0+ (CUDA 12.9–13.x) | Python `@cute.kernel` / `@cute.jit` | Full CUTLASS 4.4+ layouts, fragments, TMA/WGMMA, SM100 MMA | `cutlass.jax.cutlass_call` supports `@jax.jit`, `jax.shard_map`, `jax.vmap`, `jax.export` |
-| **`jax.ffi`** | CPU, NVIDIA/AMD/Intel GPU, TPU | C++ / CUDA (`xla/ffi/api/ffi.h`) | Zero-rewrite integration of existing optimized C++/CUDA kernels | Wrap `ffi_call` in `jax.experimental.hijax.HiPrim` + `jax.shard_map` |
+| **NVIDIA CuTe DSL** | NVIDIA SM 8.0+ (CUDA 12.9-13.x) | Python `@cute.kernel` / `@cute.jit` | Full CUTLASS 4.4+ (`nvidia-cutlass-dsl 4.9+`) layouts, TMA/WGMMA, SM100 MMA | `cutlass.jax.cutlass_call` supports `@jax.jit`, `jax.shard_map`, `jax.vmap`, `jax.export` |
+| **`jax.ffi` / `jax.executor`** | CPU, NVIDIA/AMD/Intel GPU, TPU | C++ / CUDA (`xla/ffi/api/ffi.h`) & GPU Thunks | Zero-rewrite integration of C++/CUDA kernels & XLA GPU `ThunkExecutor` splicing | Wrap `ffi_call` in `jax.experimental.hijax.HiPrim` + `jax.shard_map` |
 
 ---
 
-## 2. `jax.pallas` (Promoted to Top-Level in JAX 0.12.1)
+## 2. `jax.pallas` (Top-Level in JAX `0.12.1+`; `pallas.triton` Removed in `0.12.2`)
 
-In JAX 0.12.1 (Nov 2026), Pallas moved from `jax.experimental.pallas` to top-level `jax.pallas` (and `jax.experimental.pallas.pallas_call_p` is deprecated).
+Pallas lives at top-level `jax.pallas` (moved from `jax.experimental.pallas` in `0.12.1`; `jax.experimental.pallas.triton` and `jaxlib.triton` MLIR bindings were removed in `0.12.2`).
 
 ```python
 import jax
@@ -115,20 +115,21 @@ By default, Pallas kernels read/write HBM `Ref`s, causing extra HBM traffic for 
 - **Supported vs. Unsupported**: Pointwise ops, casts, broadcasts, transposes, `concatenate`/`split`, and full-block `reduce_sum` (e.g., RMSNorm) fuse cleanly. `lax.pad`, control flow (`scan`/`while`/`cond`), and `reduce_max`/`reduce_min` do not have default fuser rules—define `@fuser.custom_fusion` if custom block propagation is needed.
 - **Gotchas**: Unwrap `@jax.jit` via `inspect.unwrap` on the fusible path (`@jax.jit` rejects `fuser.Fusion` args), unwrap trivial 0-equation closures, and pair forward/backward fused blocks with `@jax.custom_vjp`.
 
-### 2.4 Pallas Mosaic GPU (`jax.pallas.mosaic_gpu`) & Triton Deprecation
+### 2.4 Pallas Mosaic GPU (`jax.pallas.mosaic_gpu`), Triton Removal & `jax.executor`
 
-- **Mosaic GPU (`jax.pallas.mosaic_gpu`)**: The active Pallas GPU backend targeting Ampere, Hopper (SM 9.0), and Blackwell (SM 10.0) with explicit GPU memory spaces (`SMEM`, `TMEM` on Blackwell, registers), TMA async copies (`copy_gmem_to_smem`), warpgroup/2CTA collective MMA (`wgmma`, `tcgen05_mma`), barriers, and atomics. Use `plgpu.kernel` and `jax.lax.axis_index()` / `axis_size()` (not `pl.program_id()`). Note: `mosaic_gpu` APIs evolve rapidly—pin JAX versions when deploying custom Mosaic GPU kernels.
-- **Triton Backend Deprecated**: As of JAX 0.11+, the Pallas Triton backend (`jax.pallas.triton`) is **deprecated** for removal. Migrate GPU Pallas kernels to `jax.pallas.mosaic_gpu` (or use official Triton bindings via `jax_triton` directly).
+- **Mosaic GPU (`jax.pallas.mosaic_gpu`)**: The active Pallas GPU backend targeting Ampere, Hopper (SM 9.0), and Blackwell (SM 10.0) with explicit GPU memory spaces (`SMEM`, `TMEM` on Blackwell, registers), TMA async copies (`copy_gmem_to_smem`), warpgroup/2CTA collective MMA (`wgmma`, `tcgen05_mma`), barriers, and atomics. Use `plgpu.kernel` and `jax.lax.axis_index()` / `axis_size()` (not `pl.program_id()`). Note: `mosaic_gpu` APIs evolve rapidly -- pin JAX versions when deploying custom Mosaic GPU kernels.
+- **Pallas Triton & `jaxlib.triton` Removed in JAX `0.12.2`**: `jax.experimental.pallas.triton` (`jax.pallas.triton`) and `jaxlib.triton` MLIR bindings were **removed in JAX `0.12.2`**. Migrate GPU Pallas kernels to **`jax.pallas.mosaic_gpu`** (or use standalone `jax-triton` / CuTe DSL).
+- **XLA GPU Thunk Splicing (`jax.executor`, Promoted in JAX `0.12.2`)**: Top-level **`jax.executor`** (promoted from deprecated `jax.experimental.thunky`) provides APIs to author, inspect, and splice XLA GPU `ThunkExecutor` programs when lower-level GPU schedule orchestration is required.
 
 ---
 
-## 3. NVIDIA CuTe DSL (`nvidia-cutlass-dsl`, CUTLASS 4.4+, CUDA 12.9–13.x)
+## 3. NVIDIA CuTe DSL (`nvidia-cutlass-dsl 4.9+`, CUTLASS 4.4+, CUDA 12.9-13.x)
 
 CuTe DSL lets Python engineers write CUTLASS CUDA kernels using hierarchical `(Shape, Stride)` layouts without dropping to C++ templates.
 
 ```bash
 # Install for CUDA 13.x (minimum CUDA 12.9, SM 8.0+ Ampere, recommended SM 9.0+ Hopper/Blackwell)
-pip install "nvidia-cutlass-dsl[cu13]"
+pip install "nvidia-cutlass-dsl[cu13]>=4.9.0"
 ```
 
 ### 3.1 `@cute.kernel` + `@cute.jit` + `cutlass.jax.cutlass_call`
@@ -203,9 +204,9 @@ exported = jax.export.export(jax.jit(sharded_fused_bias_relu))(
 
 ---
 
-## 4. `jax.ffi` — Standard C++/CUDA Foreign Function Interface
+## 4. `jax.ffi` -- Standard C++/CUDA Foreign Function Interface
 
-Always use typed **`jax.ffi`** (`api_version=1`, default) instead of legacy XLA custom calls (`register_custom_call_target` / `api_version=0`).
+Always use typed **`jax.ffi`** (`api_version=1`, default; supports FP8 dtypes including `float8_e5m3fnu` in JAX `0.12.2+`) instead of legacy XLA custom calls (`register_custom_call_target` / `api_version=0`).
 
 > **FFI Boundary Discipline (`J-FFI-BOUNDARY`)**: Keep domain, algorithmic, and numerical logic inside JAX or the core C++/CUDA kernel library—`jax.ffi` handlers must **only** validate buffer descriptors/dtypes, bind streams/attributes, invoke the core routine, and translate errors into `ffi::Error`.
 

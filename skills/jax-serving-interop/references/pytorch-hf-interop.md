@@ -10,35 +10,38 @@ In **December 2025**, Hugging Face `transformers` v5 removed all `Flax*` (`FlaxA
 | :--- | :--- | :--- | :--- |
 | **Direct Safetensors + Native JAX** (**Bonsai**, **MaxText**, **MaxDiffusion**, custom NNX) | Maximum TPU/GPU speed, Pathways elasticity, Shardy, Pallas/Qwix/Tokamax | HF `.safetensors` via **Orbax `options.CheckpointLayout.SAFETENSORS`** | Requires verifying weight name & transpose mapping once per architecture |
 | **EasyDeL** (`erfanzar/EasyDeL`) | HF-compatible JAX/NNX training, post-training & serving | Direct HF Hub Safetensors auto-conversion | Batteries-included HF ergonomics in JAX NNX |
-| **`TorchTPU` OSS** (Oct 2026) | 100% PyTorch on TPU (`transformers` v5, `Diffusers`, `TorchTitan`, `VeRL`, `Ray`) | Existing PyTorch `state_dict` / HF `device_map="tpu"` | Zero JAX rewrite; lacks Pathways single-controller & deep JAX compiler control |
+| **`TorchTPU` OSS** (`google-pytorch/torch_tpu`, `0.3.0+`) | 100% PyTorch on TPU (`transformers` v5, `Diffusers`, `TorchTitan`, `TorchRec`, `VeRL`, `Ray`); **replaces deprecated `PyTorch/XLA` (`torch_xla`)** | Existing PyTorch `state_dict` / `torch.device("tpu")` / `device_map="tpu"` | Zero JAX rewrite; lacks Pathways single-controller & deep JAX compiler control |
 | **`torchax`** (`google/torchax`) | Gradual PyTorch-to-JAX migration & **staged porting** (Visko blueprint) | Existing PyTorch `state_dict` / HF `from_pretrained` | Mixes PyTorch modules with `jax.jit`, Shardy & Pallas; check ops registry |
 | **Keras 3** (`KERAS_BACKEND=jax`) | Teams targeting JAX, PyTorch, and TF from one model definition | KerasHub / `.weights.h5` / Safetensors | Portable `keras.distribution`; slightly coarser control than raw NNX + Shardy |
 | **`vLLM-TorchTPU` / `SGLang-TorchTPU`** | Pure LLM/VLM serving of unmodified PyTorch HF models on TPU | Standard HF PyTorch checkpoint | Best if you only need TPU inference without maintaining JAX model code |
 
-### 1.1 `TorchTPU` OSS (Oct 2026) vs. `torchax` vs. Native JAX
+### 1.1 `TorchTPU` OSS (`torch_tpu`, Oct 2026) vs. `torchax` vs. Native JAX
 
-Co-developed with Meta and open-sourced in **October 2026**, **`TorchTPU` OSS** brings native PyTorch (`eager` debug + `torch.compile`) directly to Cloud TPUs. Choose the lowest-friction tier that satisfies your compiler and scaling requirements:
+Co-developed with Meta and open-sourced in **October 2026** (`https://github.com/google-pytorch/torch_tpu`, `pip install torch_tpu`), **`TorchTPU` OSS** brings native PyTorch (`eager` debug + `torch.compile`, `torch.device("tpu")`, `tpu_dist` distributed collectives) directly to Cloud TPUs, while **official Cloud TPU docs mark legacy `PyTorch/XLA` (`torch_xla`) deprecated** (and Preview **`google-pytorch/tpu-agent-suite`** accelerates PyTorch-on-TPU diagnostics). Choose the lowest-friction tier that satisfies your compiler and scaling requirements:
 
-| Dimension | `TorchTPU` OSS (Oct 2026) | `torchax` (`google/torchax`) | Native JAX (Flax NNX / MaxText / Bonsai) |
+| Dimension | `TorchTPU` OSS (`torch_tpu 0.3.0+`) | `torchax` (`google/torchax`) | Native JAX (Flax NNX / MaxText / Bonsai) |
 | :--- | :--- | :--- | :--- |
-| **Execution Model** | Native PyTorch (`eager` debug + `torch.compile` on XLA/TPU) | `__torch_dispatch__` tensor wrapper lowering into `jax.jit` / XLA | Pure JAX tracing (`jax.jit`, Shardy SPMD, XLA) |
-| **Ecosystem & Frameworks** | HF `transformers` v5 (`device_map="tpu"`), `Diffusers`, **`TorchTitan` + SimpleFSDP (52% MFU on 8,192 Ironwood TPUs)**, **`vLLM-TorchTPU`**, **`SGLang-TorchTPU`**, **`VeRL`**, **`Ray`**, `tpu-sync-torch` | Gradual hybrid PyTorch + `call_jax` (Optax, Shardy, Tokamax/Pallas Attention, `torchax.interop.JittableModule`) | **Cloud Pathways GA** (`JAX_PLATFORMS=proxy`), **Pallas / Tokamax**, **Qwix**, **Orbax**, **Grain**, **MaxText**, `tpu-sync-jax` |
-| **Code Migration Effort** | **Zero JAX rewrite** (standard PyTorch APIs & `torch.compile`) | **Incremental** (swap only hot blocks to JAX via `call_jax` / XProf) | **Full JAX port** (verify weight transposes & parity harness) |
-| **Best Fit** | Teams staying 100% PyTorch on TPUs across pretraining, RL (`VeRL`/`Ray`), or serving | Multimodal / world-model teams needing fast TPU bring-up + selective JAX kernel tuning | **Pathways** single-controller elasticity, **Pallas/Shardy** vertical integration, **SciML**, lowest per-step latency |
+| **Execution Model** | Native PyTorch (`torch.device("tpu")`, `eager` debug + `torch.compile`, `tpu_dist`) | `__torch_dispatch__` tensor wrapper lowering into `jax.jit` / XLA | Pure JAX tracing (`jax.jit`, Shardy SPMD, XLA) |
+| **Ecosystem & Frameworks** | HF `transformers` v5 (`device_map="tpu"`), `Diffusers`, **`TorchTitan` + SimpleFSDP (52% MFU on 8,192 Ironwood TPUs)**, **`TorchRec`**, **`vLLM-TorchTPU`**, **`SGLang-TorchTPU`**, **`VeRL`**, **`Ray`**, `tpu-sync-torch`, Preview `tpu-agent-suite` | Gradual hybrid PyTorch + `call_jax` (Optax, Shardy, Tokamax/Pallas Attention, `torchax.interop.JittableModule`) | **Cloud Pathways GA** (`JAX_PLATFORMS=proxy`), **Pallas / Tokamax**, **Qwix**, **Orbax**, **Grain**, **MaxText**, `tpu-sync-jax` |
+| **Code Migration Effort** | **Zero JAX rewrite** (replaces deprecated `torch_xla` with standard PyTorch APIs) | **Incremental** (swap only hot blocks to JAX via `call_jax` / XProf) | **Full JAX port** (verify weight transposes & parity harness) |
+| **Best Fit** | Teams staying 100% PyTorch on TPUs across pretraining, recs (`TorchRec`), RL (`VeRL`/`Ray`), or serving | Multimodal / world-model teams needing fast TPU bring-up + selective JAX kernel tuning | **Pathways** single-controller elasticity, **Pallas/Shardy** vertical integration, **SciML**, lowest per-step latency |
 
 ```python
-# TorchTPU OSS quick check in Hugging Face transformers v5
+# TorchTPU OSS (pip install "torch_tpu>=0.3.0") quick check in PyTorch & transformers v5
+import torch
+import torch_tpu  # registers the "tpu" device backend and tpu_dist collectives
 from transformers import AutoModelForCausalLM
 
-# Runs unmodified PyTorch weights natively on TPU without JAX code
+dev = torch.device("tpu")
+# Runs unmodified PyTorch weights natively on TPU without JAX code or deprecated torch_xla
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-32B", device_map="tpu")
 ```
 
 ---
 
-## 2. Direct Safetensors Loading via Orbax v1 (`options.CheckpointLayout.SAFETENSORS`)
+## 2. Direct Safetensors Loading via Orbax v1 (`SafetensorsLayout`, `0.12.13+`)
 
-`orbax-checkpoint` (`0.11.40+`, Nov 2026) supports direct Safetensors loading via **`ocp.options.CheckpointLayout.SAFETENSORS`** (including `load_pytree_async`), allowing direct device-sharded loading onto TPU/GPU meshes without first materializing full FP weights in host RAM.
+`orbax-checkpoint` (`0.12.13+`, Dec 2026) supports direct Safetensors loading via **`ocp.options.CheckpointLayout.SAFETENSORS`** (`SafetensorsLayout`), including **`F8_E8M0`** block-scaled FP8/MXFP8 scales, header-cached parallel multi-file streaming, and `load_pytree_async` -- streaming directly onto sharded TPU/GPU meshes without materializing full FP weights in host RAM.
 
 ```python
 import jax
@@ -60,10 +63,10 @@ abstract_state = {
     # ... remaining parameter specs matching Safetensors tensor layout ...
 }
 with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
-  loaded = ocp.load("model.safetensors", abstract_state)
+  loaded = ocp.load_pytree("model.safetensors", abstract_state)
 ```
 
-For sharded multi-file checkpoints (`model.safetensors.index.json`), load shard-by-shard into mapped Flax NNX `nnx.State` leaves, apply any required transposes on device, and re-save as **Orbax OCDBT** (`orbax.checkpoint.v1`) for 2x faster distributed restarts during training.
+For sharded multi-file checkpoints (`model.safetensors.index.json`), Orbax `0.12.13+` caches parsed headers for parallel loading; apply any required transposes on device and re-save as **Orbax OCDBT / Zarr v3** (`orbax.checkpoint.v1`) for 2x faster distributed restarts during training.
 
 ---
 
@@ -105,7 +108,7 @@ assert cos_sim > 0.9999 and top1_match > 0.99, f"Parity mismatch: cos={cos_sim},
 ## 4. Native JAX Model Sources (Post-Transformers v5)
 
 - **Bonsai (`jax-ml/bonsai`)**: Official `jax-ml` repository of minimal, hackable pure **Flax NNX** models (Qwen 3 in ~400 LOC, Gemma 3, Mamba-2, DINOv3, ViT, ConvNeXt, ResNet50). Ideal starting point for research, custom attention variants, and clean Safetensors weight loaders.
-- **MaxText & MaxDiffusion (`AI-Hypercomputer/maxtext`, `AI-Hypercomputer/maxdiffusion`)**: Google Cloud production-scale pure JAX implementations with built-in HF Safetensors <-> Orbax converters, Shardy/Pathways parallelism, and Tokamax/Qwix integration (Gemma 4, DeepSeek-V3, Qwen 3/3.8, Kimi-K2, Llama, Flux/Flux.2-Klein, Wan 2.1/2.2, LTX-2).
+- **MaxText & MaxDiffusion (`AI-Hypercomputer/maxtext`, `AI-Hypercomputer/maxdiffusion`)**: Google Cloud production-scale pure JAX implementations with built-in HF Safetensors <-> Orbax converters, Shardy/Pathways parallelism, and Tokamax/Qwix integration (Gemma 4, DeepSeek-V3, Qwen 3/3.8, Olmo MoE, Kimi-K2/K3, Llama, Flux/Flux.2-Klein, Wan 2.1/2.2, LTX-2).
 - **EasyDeL (`erfanzar/EasyDeL`)**: Community ecosystem bridging HF Hub Safetensors configs directly into Flax NNX models with sharding, training, and inference utilities.
 
 ---

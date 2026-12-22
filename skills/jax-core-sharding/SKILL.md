@@ -1,12 +1,12 @@
 ---
 name: jax-core-sharding
-description: "Guides JAX 0.12.1 core idioms and distributed parallelism on Shardy: Auto sharding, Explicit sharding (AxisType.Explicit), Manual jax.shard_map, pmap migration, mutable Refs (jax.new_ref), callbacks, typed PRNG keys, buffer donation, and experimental HiJAX. Use when writing or debugging JAX meshes, collectives, Refs, or core APIs. Do not use for stack selection or audits (use jax-advisor), Flax NNX/Optax/Orbax/Grain/MaxText/Tunix (use jax-training-stack), Pallas/Tokamax/Qwix/XProf (use jax-kernels-perf), or vLLM-JAX/XSE/Safetensors/torchax (use jax-serving-interop)."
+description: "Guides JAX 0.12.2+ core idioms and distributed parallelism on Shardy: Auto sharding, Explicit sharding (AxisType.Explicit), Manual jax.shard_map, pmap migration, mutable Refs (jax.new_ref), callbacks, typed PRNG keys, buffer donation, Pyrefly/Ruff/jaxtyping contracts, and experimental HiJAX. Use when writing or debugging JAX meshes, collectives, Refs, or core APIs. Do not use for stack selection or audits (use jax-advisor), Flax NNX/Optax/Orbax/Grain/MaxText/Tunix (use jax-training-stack), Pallas/Tokamax/Qwix/XProf (use jax-kernels-perf), or vLLM-JAX/XSE/Safetensors/TorchTPU (use jax-serving-interop)."
 license: Apache-2.0
 ---
 
-# JAX Core & Distributed Sharding (JAX 0.12.1+)
+# JAX Core & Distributed Sharding (JAX 0.12.2+)
 
-Use this skill for core **JAX 0.12.1** (Python 3.11-3.14) distributed parallelism on OpenXLA **Shardy**, mutable `Ref` buffers, modern callbacks, typed PRNG keys, buffer donation, runtime shape assertions, and experimental **HiJAX** types.
+Use this skill for core **JAX 0.12.2+** (Python 3.12-3.14; `scipy` is no longer a required runtime dependency) distributed parallelism on OpenXLA **Shardy**, mutable `Ref` buffers, modern callbacks, typed PRNG keys, buffer donation, static + runtime typing (`Pyrefly` + `Ruff` + `jaxtyping`), and experimental **HiJAX** types.
 
 - Detailed sharding, Shardy, `shard_map`, and `pmap` migration recipes: [Sharding Patterns](references/sharding-patterns.md)
 - Mutable `Ref` buffers, callbacks, HiJAX, typed PRNG, Chex, and `jaxtyping`: [Refs, Callbacks, and HiJAX](references/refs-and-hijax.md)
@@ -60,17 +60,17 @@ def manual_tp_matmul(a_shard, b_shard):
   - Replace data-parallel `pmap` with `jax.jit` + `NamedSharding(mesh, jax.P("data", ...))` (eliminates the leading device axis).
   - Replace custom-collective `pmap` with `jax.jit(jax.shard_map(...))` using `in_specs` / `out_specs` and `jax.make_array_from_process_local_data` for multi-host batches.
 
-## 3. Core 0.12.1 Primitives: When to Use What
+## 3. Core 0.12.2+ Primitives: When to Use What
 
 | Need | Modern 2026 API | Key Rule / Guardrail |
 | :--- | :--- | :--- |
-| **In-place mutable state** (metrics, KV caches, microbatch accum, buffer lifetimes) | `jax.new_ref` / `jax.ref` / `jax.freeze` | Reads/writes use `ref[...]` or `jax.ref.get`/`swap`. Internal refs remain pure; never return a `Ref` from `jit` or alias it as two args. |
-| **Host logging / external I/O** | `jax.debug.callback` / `jax.experimental.io_callback` | `debug.callback` returns `None`; `io_callback` returns host values (`ordered=False` for `vmap`). Never call `.item()`, `print()`, or `np.random` directly inside `@jax.jit` (`J-ASYNC-HOTPATH`, `J-JAX-SHAPED`). |
+| **In-place mutable state** (metrics, KV caches, microbatch accum, buffer lifetimes) | `jax.new_ref(..., grad=..., reread=...)` / `jax.ref` / `jax.freeze` | Reads/writes use `ref[...]` or `jax.ref.get`/`swap`. Pass `reread=True` for unmutated `Ref`s re-read under `jax.remat` (`jax_remat3=True`); never return a `Ref` from `jit` or alias it as two args. |
+| **Host logging / external I/O & grad logs** | `jax.debug.callback` / `jax.experimental.io_callback` / `jax.grad(..., with_logs=True)` | `debug.callback` returns `None`; `io_callback` returns host values (`ordered=False` for `vmap`); `with_logs=True` emits forward diagnostics cleanly. Never call `.item()`, `print()`, or `np.random` inside `@jax.jit` (`J-ASYNC-HOTPATH`). |
 | **Custom non-PyTree array types** (quantized tensors, structured sparsity) | `jax.experimental.hijax` (`HiType`, `HiPrim`) | Use only when PyTree flattening fails (e.g., distinct tangent types, invariants, Explicit Sharding type rules). Keep stable custom autodiff on `custom_jvp`/`custom_vjp`. |
 | **Randomness** | `jax.random.key(seed)` + `jax.random.split` | Typed PRNG keys carry dtype `key<fry>`; catch accidental key reuse early. Never use legacy `jax.random.PRNGKey` or host RNG inside `jit`. |
-| **Zero-copy state update** | `jax.jit(..., donate_argnums=...)` or `Ref` | Donated buffers must match input/output shape, dtype, and `NamedSharding`; `Ref` args update in-place without donation boilerplate. |
-| **Typed PyTrees & contracts** | `flax.struct.dataclass`/`NamedTuple`, `jaxtyping`, `chex` | Store state in typed PyTrees (`J-STRONG-TYPES`); put `@jax.jit` **above** `@jaxtyped(typechecker=beartype)` so checks run once at trace time. |
-| **Pure step loops & CPU tests** | `lax.scan`/`lax.fori_loop`, `jax.eval_shape` | Keep compiled steps pure (`J-SANS-IO-STEP`), avoid Python loop unrolling (`J-JAX-SHAPED`), and verify sharding on CPU via `XLA_FLAGS="--xla_force_host_platform_device_count=8"`. |
+| **Zero-copy state update & execution control** | `jax.jit(..., donate_argnums=...)`, `Ref`, `jax.execution_options` | Donated buffers must match input/output shape, dtype, and `NamedSharding`; in JAX `0.12.2+`, donated inputs are **always marked deleted** even if unaliased. |
+| **Static + runtime typing & Ruff** | `Pyrefly` (`[tool.pyrefly]`), `Ruff`, `flax.struct.dataclass`/`NamedTuple`, `jaxtyping` + `beartype`, `chex` | Default to `Pyrefly` (`Pyright` for Equinox/SciML; `ty` for Astral stack; never archived `pytype`). Configure `Ruff` (`ignore=["F722","E731","E741"]`, `B023` enabled, `" dim"` for 1D shapes). Run `pytest --jaxtyping-packages` or put `@jax.jit` **above** `@jaxtyped` (`J-STRONG-TYPES`). |
+| **Pure step loops & CPU tests** | `lax.scan`/`lax.fori_loop`, `jax.eval_shape`, `jax.avals` | Keep compiled steps pure (`J-SANS-IO-STEP`), avoid Python loop unrolling (`J-JAX-SHAPED`), and verify sharding on CPU via `XLA_FLAGS="--xla_force_host_platform_device_count=8"`. |
 
 See [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md) for the full `J-*` checklist.
 
@@ -97,12 +97,12 @@ total_loss = jax.freeze(acc_ref)
 
 ## 4. Anti-Pattern Checklist
 
-- **Never** set `jax_use_shardy_partitioner` or tune GSPMD flags; Shardy is the sole MLIR partitioner.
+- **Never** set `jax_use_shardy_partitioner` (no-op), tune GSPMD flags, or set removed `0.12.2` flags (`jax_use_simplified_jaxpr_constants` -> `jax_embedded_constants_max_bytes=-1`, `jax_accurate_default_erfc`).
 - **Never** construct `jax.sharding.Mesh(...)` without `axis_types=` expecting Explicit sharding (`Mesh` defaults to `AxisType.Auto` for compatibility; use `jax.make_mesh(...)` instead).
-- **Never** use `jax.experimental.shard_map`, `jax.pmap`, `jax.experimental.host_callback`, or `jax.random.PRNGKey` in new code.
+- **Never** use `jax.experimental.shard_map`, `jax.pmap`, `jax.experimental.host_callback`, `jax.random.PRNGKey`, deprecated `jax.lax.psend`/`jax.lax.precv` (prefer `lax.ppermute`/`all_to_all`/`psum_scatter`), or archived `pytype` in new code.
 - **Never** call `.item()`, `float()`, `np.asarray()`, `print()`, `block_until_ready()`, or `random`/`np.random` directly inside `@jax.jit` (`J-ASYNC-HOTPATH`, `J-JAX-SHAPED`, `J-SANS-IO-STEP`).
 - **Never** unroll repeated layers in Python inside `@jax.jit` (use `lax.scan`/`lax.fori_loop`), use untyped state dicts where typed PyTrees fit, or skip `jax.eval_shape` + `XLA_FLAGS="--xla_force_host_platform_device_count=8"` CPU sharding checks (`J-JAX-SHAPED`, `J-STRONG-TYPES`).
 - **Never** write raw container constructors for a `HiType` in traced user code; wrap operations in `HiPrim` subclasses and construct containers only inside `expand`.
-- **Never** pass a `Ref` twice to the same `jit` call, return a `Ref` from `jit`, or apply `jax.remat` to an impure function taking a `Ref`.
-- **Never** place `@jaxtyped(typechecker=beartype)` outside `@jax.jit` (keep `@jax.jit` outermost) or enable `from __future__ import annotations` with runtime `jaxtyping`.
-- **Never** mutate donated inputs after a `donate_argnums` call or donate buffers whose input and output shardings differ.
+- **Never** pass a `Ref` twice to the same `jit` call, return a `Ref` from `jit`, or apply `jax.remat` to an impure function mutating a `Ref` without `reread=True`.
+- **Never** place `@jaxtyped(typechecker=beartype)` outside `@jax.jit` (keep `@jax.jit` outermost), enable `from __future__ import annotations` / Ruff `FA` with runtime `jaxtyping`, or disable Ruff `F821` globally instead of writing `" dim"` for 1D shapes.
+- **Never** read or mutate donated inputs after a `donate_argnums` call (always marked deleted in `0.12.2+` even when unaliased) or donate buffers whose input and output shardings differ.

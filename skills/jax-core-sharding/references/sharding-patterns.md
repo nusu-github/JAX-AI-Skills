@@ -1,6 +1,6 @@
-# JAX 0.12.1 Distributed Sharding Patterns on Shardy
+# JAX 0.12.2+ Distributed Sharding Patterns on Shardy
 
-Reference for OpenXLA **Shardy** partitioning, Explicit vs. Auto vs. Manual (`jax.shard_map`) parallelism, `jax.pmap` migration, buffer donation, and device-local layouts in JAX `0.12.1+`.
+Reference for OpenXLA **Shardy** partitioning, Explicit vs. Auto vs. Manual (`jax.shard_map`) parallelism, `jax.pmap` migration, buffer donation, and device-local layouts in JAX `0.12.2+`.
 
 ---
 
@@ -92,7 +92,7 @@ In full **Auto Sharding** mode (`axis_types=(AxisType.Auto, ...)`):
 
 ## 3. Manual Per-Device Parallelism with `jax.shard_map`
 
-`jax.shard_map` is top-level in JAX `0.12.x` (do not use `jax.experimental.shard_map`). Inside the mapped function, arrays have **per-device shard shapes**, and communication requires explicit collectives (`lax.psum`, `lax.pmean`, `lax.psum_scatter`, `lax.all_gather`, `lax.all_to_all`, `lax.ppermute`).
+`jax.shard_map` is top-level in JAX `0.12.x` (do not use `jax.experimental.shard_map`). Inside the mapped function, arrays have **per-device shard shapes**, and communication requires explicit collectives (`lax.psum`, `lax.pmean`, `lax.psum_scatter`, `lax.all_gather`, `lax.all_to_all`, `lax.ppermute`). Avoid point-to-point `jax.lax.psend` / `jax.lax.precv` (deprecated in JAX `0.12.x`; express ring/pipeline transfers with `lax.ppermute` or `lax.all_to_all`).
 
 ```python
 from functools import partial
@@ -178,7 +178,7 @@ def update_step(params, opt_state, batch):
 
 Donation rules:
 - Input and output buffers must share the **same shape, dtype, and `NamedSharding`**; mismatched shardings force a copy and emit an unused-donation warning.
-- Do not read donated Python references after the call returns (`jax.Array` buffers become deleted).
+- As of **JAX `0.12.2+`**, donated input buffers (`donate_argnums` / `donate_argnames`) are **always marked deleted** after execution on CPU, GPU, and TPU even when XLA does not alias them to an output buffer. Never read donated Python references after the call returns.
 - Alternatively, pass a mutable `jax.ref.Ref` (from `jax.new_ref`) when updating buffers in-place across calls without explicit return plumbing.
 
 ### Device-Local Layouts (`jax.experimental.layout`)
@@ -189,9 +189,9 @@ When profiling shows HBM transpose overhead between a compile-once initializer a
 
 ## 6. Hardware Topology & Workload Sharding Patterns (2026)
 
-### 6.1 Ironwood (`TPU v7x`) Dual-Chiplet `TP=2` Parallelism
+### 6.1 Ironwood (`TPU7x`, GA) Dual-Chiplet `TP=2` Parallelism
 
-**Ironwood (`TPU v7x`)** packages two chiplets per module joined by a high-bandwidth die-to-die interconnect and introduces native **FP8 MXUs**. To exploit that interconnect without paying inter-package ICI latency on tensor-parallel collectives:
+**Ironwood (`TPU7x` / `TPU v7x`, GA Mar 2026)** packages two chiplets per module joined by a high-bandwidth die-to-die interconnect and introduces native **FP8 MXUs**. To exploit that interconnect without paying inter-package ICI latency on tensor-parallel collectives:
 - Default to **`tp=2`** along the innermost tensor-parallel axis, then compose **`FSDP + TP=2 + EP + CP`** across the wider mesh (pairing with **Tokamax** Splash Attention, Megablox Grouped MatMul, and VMEM pipelining).
 
 ```python

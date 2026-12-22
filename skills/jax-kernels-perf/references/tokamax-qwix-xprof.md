@@ -97,13 +97,14 @@ JAX_COMPILATION_CACHE_EXPECT_PGLE=yes nsys-jax -o trace.nsys-rep python train.py
 | **Blackwell Command Buffers** | `--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL` | Reduces CPU launch overhead with CUDA Graphs on Blackwell. |
 | **Memcpy Local P2P** | `--xla_gpu_use_memcpy_local_p2p=true` | Uses Copy Engine for intra-node single-process P2P transfers. |
 | **MaxText NVFP4 (Blackwell)** | `quantization=te_nvfp4` / `NVFP4BlockScaling` | Enables 16x16 Random Hadamard Transform + automatic backward **Stochastic Rounding (SR)**; pair with `remat_policy='minimal_with_context_and_quantization'`. |
-| **JAX 0.12.1 Emulated BF16** | `DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` / `_X4` | Emulates BF16 matmul precision using 3 or 4 FP8 products accumulated in FP32. |
+| **JAX 0.12.1+ Emulated BF16** | `DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` / `_X4` | Emulates BF16 matmul precision using 3 or 4 FP8 products accumulated in FP32. |
+| **JAX 0.12.2+ Block Scaling & Sparsity** | `jax.lax.dot_general_ext` (`BlockScaling`, `StructuredSparsity`) | Extended contraction primitive passing MXFP8/NVFP4 block-scale and structured-sparsity operands directly to XLA. |
 
 ---
 
-## 3. Tokamax (`openxla/tokamax`) & TPU Generation Tuning
+## 3. Tokamax (`openxla/tokamax` `0.0.19+`, `openxla.org/tokamax`) & TPU Generation Tuning
 
-Tokamax provides production-hardened JAX/Pallas kernels (plus PyTorch TPU APIs) with shared `ArgSpecs` workload catalogs, correctness tests, and autotuning.
+Tokamax (`0.0.19+`, published docs at `https://openxla.org/tokamax/`) provides production-hardened JAX/Pallas kernels (plus PyTorch TPU APIs) with shared `ArgSpecs` workload catalogs (`xprof 2.24+` trace extraction), correctness tests, and autotuning.
 
 ### 3.1 Core Operator Portfolio
 
@@ -140,25 +141,28 @@ with result:
 - **Regression Testing**: Every Tokamax op provides a portable pure-JAX reference (`_fwd`) and `ArgSpecs` workload catalogs (`test_base.py`); validate any fused or custom config against the unfused reference with `chex.assert_trees_all_close` / `all_equal`.
 - **Serialization Caveat**: Functions exported with Tokamax kernels are bound to the target device hardware (losing cross-device StableHLO portability) and follow JAX's 6-month serialization compatibility window.
 
-### 3.3 Hardware & VMEM/CAE Targeting (Ironwood, TPU 8t/8tx, TPU 8i/8i Max)
+### 3.3 Hardware & VMEM/CAE Targeting (`TPU7x` GA; `TPU 8t/8tx`, `TPU 8i/8i Max` Preview)
 
-- **Ironwood (`TPU v7x`)**: First TPU with native **FP8 MXU** + hardware SR. Configure **`TP=2`** to saturate its dual-chiplet die-to-die interconnect alongside FSDP + EP + CP, **Tokamax** Splash Attention & Megablox GMM, and explicit **VMEM** pipelining.
-- **`TPU 8t` & `TPU 8tx` (2026)**: **8t** scales 3D Torus Superpods (up to 9,600 chips / 2 PB HBM, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs FP4, 6,528 GB/s HBM BW, SparseCore, **Virgo Network**, **TPUDirect RDMA/Storage**, Arm Axion; 2.7x training perf/dollar vs. Ironwood). **8tx** (Nov 2026) adds hardware-isolated confidential computing with **5th Gen AMD EPYC** host CPUs.
-- **`TPU 8i` & `TPU 8i Max` (2026)**: **8i** uses **`Boardfly`** topology (1,152 chips/Pod, 288 GB HBM, **384 MB on-chip SRAM / VMEM**, 8,601 GB/s HBM BW, 10.1 PFLOPs FP4) plus a **Collectives Acceleration Engine (CAE)** programmed via **Pallas/Mosaic**. **8i Max** (Nov 2026) packages dual 8i chips (**2x compute, 2x SRAM, 2x HBM bandwidth**) for ultra-long-context and multi-agent serving.
+- **Ironwood (`TPU7x`, GA Mar 2026)**: First GA TPU with native **FP8 MXU** + hardware SR. Configure **`TP=2`** to saturate its dual-chiplet die-to-die interconnect alongside FSDP + EP + CP, **Tokamax** Splash Attention & Megablox GMM, and explicit **VMEM** pipelining.
+- **`TPU 8t` & `TPU 8tx` (2026 Preview / Coming Soon)**: **8t** scales 3D Torus Superpods (up to 9,600 chips / 2 PB HBM, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs FP4, 6,528 GB/s HBM BW, SparseCore, **Virgo Network**, **TPUDirect RDMA/Storage**, Arm Axion; 2.7x training perf/dollar vs. Ironwood). **8tx** (Nov 2026) adds hardware-isolated confidential computing with **5th Gen AMD EPYC** host CPUs.
+- **`TPU 8i` & `TPU 8i Max` (2026 Preview / Coming Soon)**: **8i** uses **`Boardfly`** topology (1,152 chips/Pod, 288 GB HBM, **384 MB on-chip SRAM / VMEM**, 8,601 GB/s HBM BW, 10.1 PFLOPs FP4) plus a **Collectives Acceleration Engine (CAE)** programmed via **Pallas/Mosaic**. **8i Max** (Nov 2026) packages dual 8i chips (**2x compute, 2x SRAM, 2x HBM bandwidth**) for ultra-long-context and multi-agent serving.
 
 ---
 
-## 4. Qwix (`google/qwix` `0.1.9`, Nov 2026) — Regex Model-Surgery Quantization
+## 4. Qwix (`google/qwix` `0.1.10+`, Dec 2026) -- Regex Model-Surgery Quantization
 
 Qwix intercepts `dot_general`, `einsum`, and `conv_general_dilated` using regex `QuantizationRule` paths without rewriting Flax NNX or Linen model code. When weights use `qwix.QArray`, **Tokamax automatically dispatches quantized kernels**.
 
-### 4.1 Supported Capabilities & AQT Distinction
+### 4.1 Supported Capabilities & XLA `QtProvider` (QAT vs. QT) vs. ODML `FakeQuant`
 
 - **Schemas**: Weight-only, Dynamic-Range (DRQ), and Static-Range Quantization (SRQ via `QuantStat` variables).
-- **Numerics & Calibration**: Native `int4`, `int8`, `fp8`; emulated `int1`–`int7`, `nf4`; per-channel or sub-channel (`tiled_axes`); calibration via `absmax`, `minmax`, `rms`, `fixed`; algorithms **GPTQ**, **AWQ**, **SmoothQuant**; **KV-cache quantization** (`int8`, `fp8`, `int4`).
-- **QAT vs. QT & AQT Heritage**: Qwix QAT uses fake quantization in the forward pass with full-precision STE gradients (improves quantized accuracy; does **not** accelerate training). For true quantized forward + backward **Quantized Training (QT)**, Qwix offers QT mode inspired by **AQT** (`google/aqt` `QTensor` heritage).
+- **Numerics & Calibration**: Native `int4`, `int8`, `fp8`; emulated `int1`-`int7`, `nf4`; per-channel or sub-channel (`tiled_axes`); calibration via `absmax`, `minmax`, `rms`, `fixed`; algorithms **GPTQ**, **AWQ**, **SmoothQuant**; **KV-cache quantization** (`int8`, `fp8`, `int4`).
+- **XLA QAT vs. XLA QT vs. ODML `FakeQuant` (Critical Distinction)**:
+  - **XLA QAT (`qwix.QtProvider` with `bwd_qtype=None`)**: Executes **real low-precision integer/FP8 contractions** in the forward pass (`dot_general` / `conv`) while keeping backward gradients in float STE -- making XLA QAT faster and more memory-efficient in forward execution than fake quantization.
+  - **XLA Quantized Training (`QT`, `qwix.QtProvider` with `qwix.QtRule(..., bwd_qtype="int8" | "fp8")`)**: Quantizes **both** forward and backward contractions (carrying forward the `google/aqt` `QTensor` lineage; pair backward quantization with **Stochastic Rounding**).
+  - **Edge / ODML QAT (`qwix.OdmlQatProvider`)**: Inserts fusion-aware **`FakeQuant`** operations specifically so `OdmlConversionProvider` + `ai_edge_jax` can export full-integer static-range **LiteRT** (`.tflite`) models.
 
-### 4.2 Production Patterns (PTQ, QLoRA, ODML LiteRT)
+### 4.2 Production Patterns (PTQ, XLA QAT/QT, QLoRA, ODML LiteRT)
 
 ```python
 import jax
@@ -171,15 +175,19 @@ ptq_model = qwix.quantize_model(nnx_model, qwix.PtqProvider(rules), sample_input
 
 # For huge checkpoints: build abstract template via jax.eval_shape, then quantize params directly
 abs_ptq = jax.eval_shape(lambda: qwix.quantize_model(abs_nnx_model, qwix.PtqProvider(rules), sample_input))
-# Or for Linen: ptq_params = qwix.quantize_params(fp_params, abs_ptq_params)
 
-# 2. QLoRA (NF4 base weights + trainable LoRA adapters via model surgery)
+# 2. XLA QAT (real quantized forward + float STE bwd) or full QT (quantized fwd + bwd)
+qat_model = qwix.quantize_model(nnx_model, qwix.QtProvider(rules), sample_input)
+qt_rules = [qwix.QtRule(module_path=".*", weight_qtype="fp8", act_qtype="fp8", bwd_qtype="fp8")]
+qt_model = qwix.quantize_model(nnx_model, qwix.QtProvider(qt_rules), sample_input)
+
+# 3. QLoRA (NF4 base weights + trainable LoRA adapters via model surgery)
 lora_rules = [qwix.LoraRule(weight_qtype="nf4", rank=16, alpha=0.5)]
 qlora_model = qwix.apply_lora_to_model(nnx_model, qwix.LoraProvider(lora_rules), sample_input)
 
-# 3. Edge / ODML (FakeQuant QAT -> Static Conversion -> LiteRT export)
+# 4. Edge / ODML (FakeQuant QAT -> Static Conversion -> LiteRT 2.5+ export)
 odml_rules = [qwix.QuantizationRule(weight_qtype="int8", act_qtype="int8")]
-qat_model = qwix.quantize_model(nnx_model, qwix.OdmlQatProvider(odml_rules, strict=True), sample_input)
+odml_qat_model = qwix.quantize_model(nnx_model, qwix.OdmlQatProvider(odml_rules, strict=True), sample_input)
 # After training, convert with collected params + QuantStat and export via ai_edge_jax.convert(..., _litert_converter_flags={"_experimental_strict_qdq": True})
 ```
 

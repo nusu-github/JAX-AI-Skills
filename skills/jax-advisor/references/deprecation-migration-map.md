@@ -11,23 +11,30 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 
 | Legacy Library / API | Audit Rule | 2026 Status | Recommended Migration Target |
 | :--- | :--- | :--- | :--- |
-| **`jax-ai-stack` metapackage** | `DEPS-001` | **Frozen at `2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`) | Pin individual packages explicitly (`jax>=0.12.1`, `flax>=0.12.12`, `optax>=0.2.9`, `orbax-checkpoint>=0.11.40`, `grain>=0.2.18`). |
-| **HF `transformers` `Flax*` (`FlaxAutoModel`, `FlaxPreTrainedModel`)** | `API-001` | **Removed** (Transformers v5, Dec 2025; PyTorch-only) | Direct **Safetensors** load (`Orbax v1 CheckpointLayout`) into **Bonsai**, **MaxText**, **EasyDeL**, **Tunix**, **Keras 3**, or run PyTorch code via **`TorchTPU` OSS** (`device_map="tpu"`) / **`torchax`**. |
-| **JetStream** | `DEPS-002` | **Archived read-only** (Feb 1, 2026) | **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`) with **`llm-d 1.0` + `TPU Sync`**. |
+| **`jax-ai-stack` metapackage** | `DEPS-001` | **Frozen at `2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`) | Pin individual packages explicitly (`jax>=0.12.2`, `flax>=0.12.12`, `optax>=0.2.9`, `orbax-checkpoint>=0.12.13`, `grain>=0.2.19`). |
+| **HF `transformers` `Flax*` (`FlaxAutoModel`, `FlaxPreTrainedModel`)** | `API-001` | **Removed** (Transformers v5, Dec 2025; PyTorch-only) | Direct **Safetensors** load (`Orbax v1 CheckpointLayout`) into **Bonsai**, **MaxText**, **EasyDeL**, **Tunix**, **Keras 3**, or run PyTorch code via **`TorchTPU` OSS (`torch_tpu`)** / **`torchax`**. |
+| **JetStream** | `DEPS-002` | **Archived read-only** (Feb 1, 2026) | **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`) with **`llm-d 1.1` + `TPU Sync`**. |
 | **JAXopt** (`jaxopt`) | `DEPS-002` | **EOL / Unmaintained** (PyPI notice) | **Optax** (`0.2.9` L-BFGS, projections, losses) or **Optimistix** (nonlinear optimization, root finding, least squares, implicit diff). |
+| **`pytype`** (`google/pytype`) | `DEPS-002` | **Archived** (Mar 16, 2026; frozen at `2024.10.11`, Python `<=3.12`) | **`Pyrefly`** (`[tool.pyrefly]`, default upstream across `jax`/`flax`/`optax`/`qwix`), **`Pyright` / `basedpyright`** (Equinox/SciML), or **`ty`** (`uv`+`ruff`+`ty` baselines), paired with **`jaxtyping` + `beartype`** and **`Ruff`**. |
+| **`PyTorch/XLA` (`torch_xla` / `torch-xla`)** | `DEPS-004` | **Deprecated on Cloud TPU** (Oct 2026) | **`TorchTPU` OSS (`torch_tpu`, `google-pytorch/torch_tpu`)** to stay 100% PyTorch on TPUs, **`torchax`** for staged porting, or **Native JAX**. |
 | **Haiku (`dm-haiku`)** | `DEPS-003` | **Maintenance mode** | **Flax NNX** (`flax.nnx`) or **Equinox**. |
 | **Flax Linen (`flax.linen`)** | `API-008` | **Maintenance mode** (split docs; avoid in new code) | **Flax NNX** (`flax.nnx`); migrate incrementally via **`flax.nnx.bridge`**. |
 | **Trax / Objax / Elegy** | `DEPS-002` | **Stalled / Legacy** | **Flax NNX**, **Equinox**, or **Keras 3** (for Keras-style workflows). |
 | **T5X / Pax (`paxml`) / Praxis** | `DEPS-002` | **Legacy Google infra** | **MaxText** + **Flax NNX** + **Grain** + **Orbax v1** + **Pathways**. |
-| **`jax2tf` -> TF Serving** | `API-007` | **Legacy serving detour** (TF 2.21 maintenance Mar 2026) | **XLA Serving Engine (`XSE` / NSE) + Orbax Serialization** or **Direct PJRT C API** (server), and **Qwix ODML + LiteRT (`ML Drift` GPU engine) / LiteRT-LM** or **IREE** (edge). |
+| **`jax2tf` -> TF Serving** | `API-007` | **Legacy serving detour** (TF 2.21+ maintenance Mar 2026) | **XLA Serving Engine (`XSE`, `xla-saved-model`) + Orbax Serialization** or **Direct PJRT C API** (server), and **Qwix ODML + LiteRT (`ML Drift` GPU engine) / LiteRT-LM** or **IREE** (edge). |
 | **GSPMD / `jax_use_shardy_partitioner`** | `API-006` | **Retired / No-op flag** | **Shardy** (default MLIR partitioner) with `jax.jit` + `NamedSharding` / `AxisType.Explicit`. |
+| **`jax_use_simplified_jaxpr_constants` / `jax_accurate_default_erfc`** | `API-015` | **Removed** (JAX 0.12.2) | Set `jax_embedded_constants_max_bytes=-1` to embed constants in lowered HLO; default `lax.erfc` lowering is permanent. |
 | **`jax.experimental.host_callback`** | `API-002` | **Removed** | `jax.debug.callback` (inspection/logging) or `jax.experimental.io_callback` (ordered I/O returning values). |
-| **`jax.experimental.pallas`** | `API-003` | **Promoted to top-level** (JAX 0.12.1) | **`jax.pallas`** (and `jax.pallas.tpu`, `jax.pallas.mosaic_gpu`, Fuser API). |
+| **`jax.experimental.pallas.triton` / `jax.pallas.triton` / `jaxlib.triton`** | `API-012` | **Removed** (JAX 0.12.2) | **`jax.pallas.mosaic_gpu`** or official Triton bindings via **`jax_triton`** (`jax-ml/jax-triton`). |
+| **`jax.experimental.pallas`** | `API-003` | **Promoted to top-level** (JAX 0.12.1) | **`jax.pallas`** (and `jax.pallas.tpu`, `jax.pallas.tpu_sc`, `jax.pallas.mosaic_gpu`, Fuser API). |
+| **`jax.experimental.thunky`** | `API-013` | **Promoted to top-level** (JAX 0.12.2; deprecated) | **`jax.executor`** (`import jax.executor` for XLA GPU `ThunkExecutor` programs). |
 | **`jax.experimental.shard_map`** | `API-004` | **Promoted to top-level** | **`jax.shard_map`**. |
 | **`jax.experimental.export` / raw `compiler_ir()`** | `API-011` | **Deprecated** / unversioned | Top-level **`jax.export`** (`Exported` + StableHLO VHLO bytecode; 6mo backward / 3wk forward `jaxlib`, 5yr/2yr StableHLO opset). |
+| **`jax.lax.psend` / `jax.lax.precv`** | `API-014` | **Deprecated** (JAX 0.12) | `jax.shard_map` collectives (`jax.lax.ppermute`, `all_to_all`, `psum_scatter`). |
 | **Legacy `jax.pmap`** | `API-005` | Unified onto `jit`+`shard_map` (0.9.2+; no implicit resharding) | `jax.jit` + `NamedSharding` (global array view) or `jax.shard_map` (explicit per-device collectives). |
 | **`jax.random.PRNGKey`** | `API-009` | **Legacy untyped key** | **`jax.random.key`** (typed key arrays). |
 | **Legacy XLA custom call (`register_custom_call_target`)** | `API-010` | **Replaced** | **`jax.ffi`** (`jax.ffi.ffi_call` / `register_ffi_target`) or **NVIDIA CuTe DSL** (`cutlass.jax.cutlass_call`). |
+| **`from __future__ import annotations` with runtime `jaxtyping`** | `IDIOM-004` | **Breaks runtime/trace-time shape checks** | Remove `__future__.annotations` in `jaxtyping`-checked modules (Python 3.12-3.14; PEP 649 in 3.14) and keep `FA` off in Ruff. |
 
 ## 2. Concrete Code Migration Patterns
 
@@ -133,17 +140,18 @@ Because `transformers>=5.0` (Dec 2025) removed `FlaxAutoModel` and all `Flax*` c
    - Multi-head / GQA fused QKV projection splits and RoPE interleaved vs half-split conventions.
 2. **Zero-rewrite PyTorch execution on TPU/JAX**: Wrap the PyTorch HF model with **`torchax`** (`google/torchax`).
 
-### 2.6 Top-Level Pallas, `jax.export`, Typed PRNGs, `jax.ffi`, and Serving
+### 2.6 Top-Level Pallas, `jax.executor`, `jax.export`, Typed PRNGs, `jax.ffi`, and Serving
 
-- **Pallas**: Replace `from jax.experimental import pallas as pl` with `from jax import pallas as pl` (or `jax.pallas`).
+- **Pallas & Mosaic GPU**: Replace `from jax.experimental import pallas as pl` with `from jax import pallas as pl` (or `jax.pallas`). Because `jax.experimental.pallas.triton` and `jaxlib.triton` were **removed in JAX 0.12.2**, migrate GPU Pallas kernels to `jax.pallas.mosaic_gpu` or `jax_triton`.
+- **XLA GPU Thunks**: Replace deprecated `jax.experimental.thunky` with top-level `import jax.executor`.
 - **Export**: Replace `jax.experimental.export` (or archiving `jit().lower().compiler_ir()`) with top-level `jax.export.export(...)` + `Exported.serialize()` / `mlir_module_serialized` (StableHLO VHLO bytecode).
 - **PRNG keys**: Replace `jax.random.PRNGKey(0)` with typed `jax.random.key(0)`.
 - **External C++/CUDA ops**: Replace legacy XLA `register_custom_call_target` with `jax.ffi.register_ffi_target` + `jax.ffi.ffi_call` (or `cutlass.jax.cutlass_call` via `nvidia-cutlass-dsl`).
-- **Serving & Edge**: Replace **JetStream** with **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`) behind **`llm-d 1.0` + `TPU Sync`**; replace `jax2tf -> TF Serving` with **XLA Serving Engine (`XSE`, `openxla/xla-serving`; formerly NSE) + Orbax Serialization** or **Direct PJRT C API** (C++/Rust/Go) on servers, and **Qwix ODML + LiteRT (`ML Drift` GPU engine) / LiteRT-LM** or **StableHLO -> IREE** (`.vmfb`) on edge.
+- **Serving & Edge**: Replace **JetStream** with **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`) behind **`llm-d 1.1` + `TPU Sync`**; replace `jax2tf -> TF Serving` with **XLA Serving Engine (`XSE`, `openxla/xla-serving` + `xla-saved-model`)** or **Direct PJRT C API** (C++/Rust/Go) on servers, and **Qwix ODML + LiteRT (`ML Drift` GPU engine) / LiteRT-LM** or **StableHLO -> IREE** (`.vmfb`) on edge.
 
-### 2.7 Staged PyTorch-to-TPU/JAX Porting (`TorchTPU` OSS vs `torchax`)
+### 2.7 Staged PyTorch-to-TPU/JAX Porting (`TorchTPU` OSS vs `torchax`, Replacing `torch_xla`)
 
-1. **Stay 100% PyTorch on TPUs (`TorchTPU` OSS, Oct 2026)**: When migrating PyTorch workloads to Cloud TPUs without rewriting model code into JAX, use **`TorchTPU`** (`transformers` v5 `device_map="tpu"`, `Diffusers`, **`TorchTitan` + SimpleFSDP** reaching 52% MFU across 8,192 Ironwood TPUs, **`vLLM-TorchTPU`**, **`SGLang-TorchTPU`**, `VeRL`, `Ray`).
+1. **Stay 100% PyTorch on TPUs (`TorchTPU` OSS, `google-pytorch/torch_tpu`)**: `PyTorch/XLA` (`torch_xla`) is officially deprecated on Cloud TPU. When migrating PyTorch workloads to Cloud TPUs without rewriting model code into JAX, install **`TorchTPU`** (`pip install torch_tpu`, `torch.device("tpu")`, `transformers` v5 `device_map="tpu"`, `Diffusers`, **`TorchTitan` + SimpleFSDP** reaching 52% MFU across 8,192 Ironwood TPUs, `TorchRec`, **`vLLM-TorchTPU`**, **`SGLang-TorchTPU`**, `VeRL`, `Ray`, and `tpu-agent-suite`).
 2. **Staged PyTorch-to-JAX Porting (`torchax` + XProf -> Selective Pure JAX)**:
    - Run existing PyTorch components on TPU quickly using **`torchax` + Pallas Attention**, profile with **XProf / Managed XProf**, and selectively rewrite only profiler-verified latency bottlenecks into pure JAX (Visko blueprint: **5.8x audio speedup**, achieving **1.07x real-time playback at 18 fps** on one TPU slice).
    - **Continuous batch=1 video/world-model rules**: Use **Ulysses context parallelism** (beats TP and Ring Attention at `batch=1`), stay in **native BF16** (avoids cross-chunk FP8 error accumulation), and enable **persistent XLA compilation caching**.

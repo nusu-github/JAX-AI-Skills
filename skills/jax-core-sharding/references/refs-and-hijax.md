@@ -1,6 +1,6 @@
-# Mutable Refs, Callbacks, HiJAX, Typed PRNG & Runtime Assertions
+# Mutable Refs, Callbacks, HiJAX, Typed PRNG & Type Checking
 
-Reference for JAX `0.12.1+` stateful `Ref` buffers, modern host callbacks, experimental `jax.experimental.hijax` custom types, typed PRNG keys, and `chex` / `jaxtyping` contracts.
+Reference for JAX `0.12.2+` stateful `Ref` buffers, modern host callbacks, experimental `jax.experimental.hijax` custom types, typed PRNG keys, and `Pyrefly` / `Ruff` / `chex` / `jaxtyping` contracts.
 
 ---
 
@@ -14,8 +14,9 @@ Reference for JAX `0.12.1+` stateful `Ref` buffers, modern host callbacks, exper
 import jax
 import jax.numpy as jnp
 
-# Allocate and mutate a Ref in place
+# Allocate and mutate a Ref in place (JAX 0.12.2+ supports grad= and reread= flags)
 kv_ref = jax.new_ref(jnp.zeros((8, 128, 64), dtype=jnp.bfloat16))
+ro_cache_ref = jax.new_ref(jnp.ones((64,), dtype=jnp.float32), grad=False, reread=True)
 
 @jax.jit
 def write_kv_slot(kv_cache_ref, step_idx, k_slice):
@@ -26,17 +27,20 @@ write_kv_slot(kv_ref, 3, jnp.ones((8, 64), dtype=jnp.bfloat16))
 frozen_kv = jax.freeze(kv_ref)  # invalidates kv_ref and returns immutable jax.Array
 ```
 
-### Purity, Aliasing & Transform Rules
+### Purity, Aliasing, `reread=True` & Transform Rules
 
 - **Caller purity**: A function that creates and freezes a `Ref` internally is **pure** and works with `grad`, `vmap`, `shard_map`, and `remat`. A function taking a `Ref` arg or closing over one is **impure** (sequenced in Python program order).
+- **`grad=` and `reread=` options (JAX 0.12.2+)**:
+  - `jax.new_ref(init_val, grad=False)` marks a `Ref` as non-differentiable (e.g., step counters, diagnostic buffers, integer caches).
+  - `jax.new_ref(init_val, reread=True)` promises the `Ref` is not mutated across a rematerialized region, allowing `jax.checkpoint` / `jax.remat` (under `jax_remat3=True`) to re-read the `Ref` in the backward pass instead of saving activation copies. Without `reread=True`, `jax.remat` rejects impure functions mutating or reading external `Ref`s.
 - **Anti-aliasing restrictions** (enforced at trace time):
   - Cannot return a `Ref` from `@jax.jit`, `scan`, `while_loop`, or `cond`.
   - Cannot pass the same `Ref` twice to one `jit` call, nor pass a `Ref` while also closing over it.
   - Cannot call `jax.freeze(ref)` outside the scope that created `ref`.
-  - Cannot `jax.vmap` or `jax.shard_map` a function that **closes over** a `Ref` (pass the `Ref` as an explicit argument mapped via `in_axes`/`in_specs`), and cannot apply `jax.checkpoint` (`jax.remat`) to an impure function.
+  - Cannot `jax.vmap` or `jax.shard_map` a function that **closes over** a `Ref` (pass the `Ref` as an explicit argument mapped via `in_axes`/`in_specs`), and cannot apply `jax.remat` to an impure function mutating a `Ref` without `reread=True`.
 - **Arithmetic syntax**: Never pass a `Ref` directly to `jnp.sin(ref)`; read an `Array` first via `ref[...]` or `jax.ref.get(ref, idx)`. Out-of-bounds static indices raise errors rather than clamping.
 
-### Autodiff with `Ref` (`jax.vjp(...).with_refs(...)`)
+### Autodiff with `Ref` (`jax.vjp(...).with_refs(...)`) & Auxiliary Grad Logs
 
 `jax.grad` cannot differentiate directly with respect to a `Ref` argument. Instead, use `jax.vjp` and bind gradient accumulators via `.with_refs(...)`:
 
@@ -61,6 +65,7 @@ For value arguments where only some gradients are needed, mix entries in `.with_
 - Pass a `Ref` to accumulate in-place (`grad_acc += ct`).
 - Pass `jax.ad.GradValue()` to return that argument's cotangent as a normal immutable value.
 - Pass `jax.ad.DontWant()` to skip computing that argument's cotangent entirely (dead-code elimination in transpose rules).
+- **Auxiliary forward diagnostics & execution controls (`0.12.1+` / `0.12.2+`)**: Use `jax.grad(..., with_logs=True)` / `jax.value_and_grad(..., with_logs=True)` to emit auxiliary forward logs cleanly without manual tuple-plumbing boilerplate, `jax.avals` for public abstract-value inspection, and `jax.execution_options` for per-call execution options on compiled callables.
 
 ---
 
@@ -167,7 +172,7 @@ Key HiJAX implementation rules:
 
 ---
 
-## 4. Typed PRNG Keys, `Chex`, and `jaxtyping`
+## 4. Typed PRNG Keys, Static Checkers (`Pyrefly`), `Ruff`, `Chex`, and `jaxtyping`
 
 ### Typed PRNG (`jax.random.key`)
 
@@ -181,9 +186,33 @@ k_steps = jax.random.split(k_train, 8)
 
 During testing, wrap critical stochastic code with `with jax.debug_key_reuse(True):` (or `jax.experimental.key_reuse`) to catch accidental reuse of the same PRNG key.
 
-### Shape & Tree Contracts (`jaxtyping` + `beartype` and `Chex`)
+### Two-Layer Type Checking & Linting (`Pyrefly` + `jaxtyping`/`beartype` + `Ruff`)
 
-- **`jaxtyping` + `beartype`**: Place `@jax.jit` **above** `@jaxtyped(typechecker=beartype)` so shape/dtype checks execute once at trace time with zero runtime dispatch overhead. Avoid `from __future__ import annotations` in modules using runtime `jaxtyping`.
+Because Python static type checkers do not prove dynamic rank/axis-dimension expressions (`"batch seq dim"`), pair **Layer 1 static type checking** with **Layer 2 trace-time shape/dtype checking** and a **JAX-safe `Ruff` config**:
+
+1. **Layer 1 -- Static Type Checker**:
+   - **Default (`Pyrefly`, `[tool.pyrefly]`)**: Aligned with upstream `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`; supports `jaxtyping`'s `@static_jaxtyping` protocol natively. Always define an explicit `[tool.pyrefly]` section in `pyproject.toml`.
+   - **Equinox / SciML (`Pyright` or `basedpyright`, `[tool.pyright]`)**: Aligned with `equinox`/`diffrax`/`optimistix`/`lineax` (`reportIncompatibleVariableOverride = false` for abstract `eqx.Module` fields).
+   - **All-Astral `uv` + `ruff` + `ty` (`ty 1.5+`, `[tool.ty]`)**: Fast Rust gradual baseline for CI/monorepos without `pyrefly` (`ty` treats `Float[Array, "..."]` structurally as `Array`).
+   - **Never use `pytype`**: `google/pytype` is archived (EOL Mar 2026, capped at Python `<=3.12`, incompatible with JAX `0.12.2+` which requires Python `>=3.12`).
+2. **Layer 2 -- Trace-Time Shape/Dtype Contracts (`jaxtyping` + `beartype` and `Chex`)**:
+   - In test suites, run **`pytest --jaxtyping-packages=my_pkg,beartype.beartype`** (via `install_import_hook`) so annotated functions are checked during CI without runtime decorator clutter.
+   - When decorating explicitly, place `@jax.jit` **above** `@jaxtyped(typechecker=beartype)` so checks execute once at trace time with zero per-step dispatch overhead.
+   - **Never** add `from __future__ import annotations` (or Ruff `FA` rules) in modules using runtime `jaxtyping`.
+3. **Linter & Formatter (`Ruff`)**:
+   - Add `ignore = ["F722", "E731", "E741"]` under `[tool.ruff.lint]` (`F722` avoids syntax false positives on multi-axis `jaxtyping` strings) and keep **`B023`** (`flake8-bugbear`) enabled to catch loop-variable capture bugs inside `lax.scan` / `fori_loop` closures.
+   - For **single-axis 1D annotations**, include a leading space (`Float[Array, " dim"]` or `" *batch"`) instead of disabling `F821` globally.
+
+```toml
+# pyproject.toml
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+python-version = "3.12"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+ignore = ["F722", "E731", "E741"]  # F722: jaxtyping strings; never enable "FA"
+```
 
 ```python
 from beartype import beartype
@@ -196,8 +225,9 @@ from jaxtyping import Array, Float, jaxtyped
 def scaled_residual(
     x: Float[Array, "batch seq dim"],
     w: Float[Array, "dim dim"],
+    bias: Float[Array, " dim"],  # leading space avoids Ruff F821 on 1D axis names
 ) -> Float[Array, "batch seq dim"]:
-  return x + (x @ w)
+  return x + (x @ w) + bias
 
 # Chex for structural unit tests & multi-step assertions:
 def verify_step_outputs(tree_a, tree_b, logits):

@@ -1,22 +1,23 @@
 # Flax NNX, Equinox, Optax, Orbax v1 & Grain Reference
 
-Deep implementation guide for the 2026 core JAX training stack (JAX `0.12.1+`).
+Deep implementation guide for the late-2026 core JAX training stack (JAX `0.12.2+`, Python `3.12-3.14`).
 
 ---
 
 ## 1. Packaging: Explicit Pinning Over `jax-ai-stack`
 
-The `jax-ai-stack` metapackage on PyPI is frozen at **`2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`). Always declare explicit version floors instead:
+The `jax-ai-stack` metapackage on PyPI is frozen at **`2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`). Always declare explicit version floors instead (`jax[cuda13]` is the recommended default extra for NVIDIA Ampere+ GPUs; `scipy` is no longer a required JAX runtime dependency as of `0.12.2`):
 
 ```toml
-# pyproject.toml (CUDA 12.9-13.x GPU or Cloud TPU extras)
+# pyproject.toml (Python >=3.12; CUDA 13.x Ampere+ GPU or Cloud TPU extras)
 [project]
+requires-python = ">=3.12"
 dependencies = [
-  "jax[cuda13]>=0.12.1",       # or jax[tpu]>=0.12.1
+  "jax[cuda13]>=0.12.2",       # or jax[tpu]>=0.12.2
   "flax>=0.12.12",
   "optax>=0.2.9",
-  "orbax-checkpoint>=0.11.40",
-  "grain>=0.2.18",
+  "orbax-checkpoint>=0.12.13",
+  "grain>=0.2.19",
 ]
 ```
 
@@ -130,20 +131,21 @@ def step(model, opt_state, tx, x, y):
 Optax (`0.2.9`) absorbed L-BFGS, projections, and optimization primitives from retired **JAXopt**.
 
 - **Composable chains (`optax.chain`)**: Combine `optax.clip_by_global_norm(1.0)`, schedules (`optax.warmup_cosine_decay_schedule`), and optimizers; wrap with `optax.MultiSteps(tx, every_k_schedule=4)` for gradient accumulation.
+- **Subnormal `eps` trace-time check (`0.2.9`)**: Scale transforms (`adam`, `adamw`, `rmsprop`, `adagrad`, etc.) raise an explicit trace-time error if a concrete `eps` underflows into a subnormal value for the optimizer state dtype (for example, `eps=1e-8` with `mu_dtype=jnp.float16`). Keep second moments in `float32`/`bfloat16` or set `eps >= 1e-7` for `float16` states.
 - **Muon (`optax.contrib.muon`)**: Applies Newton-Schulz orthogonalized momentum to 2D matrix parameters and automatically falls back to AdamW for embeddings/1D norms/biases (override with `muon_weight_mask` or `MuonDimensionNumbers` for >2D tensors). Widely used in MaxText LLM pretraining alongside **Shampoo**.
 - **L-BFGS (`optax.lbfgs`)**: Second-order quasi-Newton optimization with built-in zoom linesearch (`optax.value_and_grad_from_state`) for SciML, PINNs, and low-batch fine-tuning.
 
 ---
 
-## 5. Orbax v1 (`orbax-checkpoint 0.11.40+`, `arXiv:2605.23066`)
+## 5. Orbax v1 (`orbax-checkpoint 0.12.13+`, `arXiv:2605.23066`)
 
-Use the concise **`orbax.checkpoint.v1`** API backed by **TensorStore + OCDBT** (up to **3.5x faster save** and **2x faster load** than PyTorch DCP):
+Use the concise **`orbax.checkpoint.v1`** API backed by **TensorStore + OCDBT / Zarr v3** (up to **3.5x faster save** and **2x faster load** than PyTorch DCP):
 
 - **Singular checkpoints**: `ocp.save_pytree(path, state)` / `ocp.load_pytree(path, abstract_state)` (plus `save_pytree_async` / `load_pytree_async`, and `save_checkpointables` / `load_checkpointables`).
-- **Sequence-of-steps**: `ocp.training.Checkpointer(directory)` provides async background saves, retention/GC, and multi-tier / emergency checkpointing.
+- **Sequence-of-steps & Pathways snapshots (`0.12.13+`)**: `ocp.training.Checkpointer(directory)` defaults to `save_decision_policy=ContinuousCheckpointingPolicy()` for zero-idle async background saves, retention/GC, multi-tier / emergency checkpointing, `CompressionPreset` profiles, slice-0-down Pathways colocated save resilience, and `ocp.training.pathways.Snapshotter` for fast host-memory snapshots.
 - **Topology-agnostic resharding & casting**: Pass an `abstract_state` PyTree of `jax.ShapeDtypeStruct(..., sharding=NamedSharding(...))` to `load(...)` so Orbax validates shapes/dtypes and loads directly into a new mesh topology without inter-device movement.
 - **OCDBT sizing heuristic**: OCDBT coalesces array shards into ~2 GiB chunks for large multi-host models (Llama 70B/405B+); for tiny single-host models, non-OCDBT avoids B+ tree merge overhead.
-- **Direct Safetensors loading**: Use `CheckpointLayout.SAFETENSORS` via `ocp.Context`:
+- **Direct Safetensors loading (`SafetensorsLayout`)**: Supports `F8_E8M0` block-scaled FP8/MXFP8 metadata and header-cached parallel multi-file streaming via `CheckpointLayout.SAFETENSORS`:
 
 ```python
 from orbax.checkpoint import v1 as ocp
@@ -154,7 +156,7 @@ with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
 
 ---
 
-## 6. Grain (`0.2.18+`): Deterministic Pipelines & Exact Replay
+## 6. Grain (`0.2.19+`): Deterministic Pipelines & Exact Replay
 
 **Grain** provides pure-CPU, TF-free deterministic data loading (`MapDataset` for random-access sources like ArrayRecord, Bagz, Parquet, GCS; `IterDataset` for sequential streaming/batching) with Prometheus telemetry:
 

@@ -14,7 +14,7 @@ Canonical engineering rules for writing, porting, testing, and documenting idiom
 | [J-JAX-SHAPED](#J-JAX-SHAPED) | `must` / `should` | Separate domain math from imperative mechanics when authoring or porting to JAX. |
 | [J-SINGLE-PATH](#J-SINGLE-PATH) | `should` | Expose one canonical implementation path; retire migration seams after parity passes. |
 | [J-FFI-BOUNDARY](#J-FFI-BOUNDARY) | `must` / `should` | Keep computation in JAX or core libraries; FFI/PJRT glue only translates buffers and status. |
-| [J-STRONG-TYPES](#J-STRONG-TYPES) | `must` / `should` | Prefer typed PyTrees, outermost `@jax.jit` above `@jaxtyped`, `jax.eval_shape`, and `AxisType.Explicit`. |
+| [J-STRONG-TYPES](#J-STRONG-TYPES) | `must` / `should` | Prefer typed PyTrees, `Pyrefly` + `Ruff` + `jaxtyping`/`beartype`, outermost `@jax.jit`, and `AxisType.Explicit`. |
 | [J-DOCUMENTED-MAGIC](#J-DOCUMENTED-MAGIC) | `should` | Document why hardware- and compiler-coupled constants were chosen and what breaks if altered. |
 | [J-SANS-IO-STEP](#J-SANS-IO-STEP) | `must` / `should` | Separate pure JAX step math from Grain/Orbax/logging I/O; run local CPU sharding tests. |
 | [J-INVARIANT-TESTS](#J-INVARIANT-TESTS) | `must` / `should` | Test mathematical, compilation, and sharding invariants—never tautological mirrors. |
@@ -34,7 +34,7 @@ Canonical engineering rules for writing, porting, testing, and documenting idiom
 
 Separate domain math from execution mechanics when porting or writing models. Express computations as pure array transformations over static shapes and global shardings rather than imperative Python control flow or manual per-rank plumbing:
 
-| Imperative / Legacy Pattern | Idiomatic JAX 0.12+ Pattern | Why / Guardrail |
+| Imperative / Legacy Pattern | Idiomatic JAX 0.12.2+ Pattern | Why / Guardrail |
 | :--- | :--- | :--- |
 | Python `for`-loops over steps/layers | `jax.lax.scan` or `jax.lax.fori_loop` | Prevents graph unrolling, long compile times, and HBM bloat |
 | Data-dependent `if`/`else` on arrays | `jax.lax.cond`, `jax.lax.switch`, or `jnp.where` | Avoids `TracerBoolConversionError` inside `@jax.jit` (`must`) |
@@ -58,11 +58,36 @@ Expose one canonical implementation path per module. Treat `flax.nnx.bridge` (du
 Keep domain math and numerical algorithms in JAX or a standalone core library; FFI wrappers **must** only marshal buffer descriptors, validate shapes/dtypes/layouts, and translate error statuses. This applies equally to in-process `jax.ffi` handlers (`register_ffi_target` / `ffi_call`) and Python-free **Direct PJRT C API** or **XSE** binaries in C++, Rust, or Go (where logic lives in the exported StableHLO graph or core module).
 
 <a id="J-STRONG-TYPES"></a>
-### J-STRONG-TYPES: Prefer Typed PyTrees, `jaxtyping`, and `AxisType.Explicit` (`must` / `should`)
+### J-STRONG-TYPES: Typed PyTrees, Two-Layer Type Checking (`Pyrefly` + `jaxtyping`), `Ruff`, and `AxisType.Explicit` (`must` / `should`)
 
-**Why:** Untyped dictionaries defer structural failures to runtime, and implicit sharding axes hide expensive compiler-inserted resharding until profiling.
+**Why:** Untyped dictionaries defer structural bugs to runtime, implicit sharding axes hide expensive compiler-inserted resharding, and unconfigured linters collide with `jaxtyping` annotations.
 
-Model structured state as typed PyTrees (`nnx.Module`, `equinox.Module`, `flax.struct.dataclass`, or `NamedTuple`) instead of raw dicts. Annotate array shapes/dtypes with `jaxtyping`, placing `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` (`must` so checks execute once at trace time with zero runtime overhead; omit `from __future__ import annotations`). Validate layouts with `jax.eval_shape` and `AxisType.Explicit` meshes so `jax.typeof(x).sharding` catches silent all-gathers at trace time:
+1. **Typed PyTrees & `AxisType.Explicit`**: Model structured state as typed PyTrees (`nnx.Module`, `equinox.Module`, `flax.struct.dataclass`, or `NamedTuple`) rather than raw dicts. Validate layouts with `jax.eval_shape` and `AxisType.Explicit` meshes so `jax.typeof(x).sharding` catches silent all-gathers at trace time.
+2. **Layer 1 — Static Structural Type Checking (`Pyrefly` Default; Never Archived `pytype`)**:
+   - **`Pyrefly` (`pyrefly>=1.5`, Default)**: Standard static checker adopted upstream across `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`, with optional `@static_jaxtyping` static tensor-shape inference. Always configure `[tool.pyrefly]` explicitly so CLI runs do not fall back to a minimal unconfigured preset.
+   - **Contextual Alternatives**: Use **`Pyright` / `basedpyright`** for **Equinox / SciML** codebases (setting `reportIncompatibleVariableOverride = false` for `eqx.AbstractVar`), or **`ty` (`ty>=1.5`)** when standardizing on an all-Astral `uv` + `ruff` + `ty` stack or incremental CI baselines (`ty check --update-baseline`). Never use **`pytype`** (archived March 2026, frozen at `2024.10.11`, Python `<=3.12`).
+3. **Layer 2 — Trace-Time / Test-Time Shape & Dtype Checking (`jaxtyping` + `beartype`)**:
+   - Prefer `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `install_import_hook`) in test suites for zero-overhead package-wide checks. When decorating compiled boundaries directly, place `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` (`must` so checks run once at trace time), and **must** omit `from __future__ import annotations` (`IDIOM-004`).
+4. **JAX-Safe `Ruff` Configuration (`ruff>=0.17.8`)**:
+   - Enable `select = ["E", "F", "I", "UP", "B"]` (`B023` catches Python loop-variable closure bugs inside `lax.cond` / `jit`), ignore `"F722"` (multi-axis `jaxtyping` strings) plus `"E731"`/`"E741"` (idiomatic `jax.tree.map` lambdas and math names), prepend a leading space on 1D shapes (`Float[Array, " dim"]`) instead of disabling `"F821"`, and never enable `"FA"` (`flake8-future-annotations`).
+
+```toml
+# pyproject.toml (recommended late-2026 JAX lint + 2-layer typing setup)
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"] # B023 catches loop-closure capture bugs in JAX transforms
+ignore = ["F722", "E731", "E741"]   # F722: jaxtyping strings; E731: tree.map lambdas; E741: math vars
+
+[tool.pyrefly] # Default static checker (use [tool.pyright] for Equinox/SciML or [tool.ty] for Astral stack)
+python-version = "3.12"
+project-includes = ["src", "tests"]
+
+[tool.pytest.ini_options]
+addopts = "--jaxtyping-packages=my_pkg,beartype.beartype"
+```
 
 ```python
 from beartype import beartype

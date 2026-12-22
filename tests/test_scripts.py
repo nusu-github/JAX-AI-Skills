@@ -370,6 +370,92 @@ class TestValidatePlugin(unittest.TestCase):
             self.assertIn("unrestricted", msgs)
             self.assertIn("does-not-exist", msgs)
 
+    def test_frontmatterless_rules_agents_and_gemini_pass_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = create_minimal_valid_plugin(Path(tmp))
+            (plugin_dir / "rules" / "AGENTS.md").write_text(
+                "# Workspace Agent Guidance\n\nSee [README](../README.md).\n",
+                encoding="utf-8",
+            )
+            (plugin_dir / "rules" / "GEMINI.md").write_text(
+                "# Gemini Instructions\n\nPrefer `Pyrefly` and `Ruff`.\n",
+                encoding="utf-8",
+            )
+            (plugin_dir / "README.md").write_text(
+                "# Sample Plugin\n\nRead [skill](skills/sample-skill/SKILL.md).\n",
+                encoding="utf-8",
+            )
+            res = run_cli(VALIDATE_SCRIPT, "--strict", "--json", str(plugin_dir))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            out = json.loads(res.stdout)
+            self.assertTrue(out["valid"])
+            self.assertEqual(out["metrics"]["rules_count"], 4)
+
+            # Regular rule files without frontmatter must still fail
+            (plugin_dir / "rules" / "no-frontmatter.md").write_text(
+                "Missing YAML frontmatter.\n", encoding="utf-8"
+            )
+            res_bad = run_cli(VALIDATE_SCRIPT, "--json", str(plugin_dir))
+            self.assertEqual(res_bad.returncode, 1)
+
+    def test_rule_size_author_schema_agent_booleans_and_broken_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = create_minimal_valid_plugin(Path(tmp))
+            pjson_path = plugin_dir / "plugin.json"
+            pdata = json.loads(pjson_path.read_text(encoding="utf-8"))
+            pdata["author"] = {
+                "name": "tester",
+                "email": "not-an-email",
+                "github": "extra-key",
+            }
+            pjson_path.write_text(json.dumps(pdata), encoding="utf-8")
+
+            (plugin_dir / "README.md").write_text(
+                "Broken root link: [missing](docs/missing.md)\n", encoding="utf-8"
+            )
+            (plugin_dir / "rules" / "AGENTS.md").write_text(
+                "Broken rule link: [missing](nope.md)\n" + ("x" * 24100),
+                encoding="utf-8",
+            )
+            (plugin_dir / "agents" / "reviewer.md").write_text(
+                "---\n"
+                "name: jax-reviewer\n"
+                "description: Reviewer.\n"
+                "inheritCustomizations: yes_string\n"
+                "excludeDefaultComponents: 123\n"
+                "---\n\n"
+                "Broken agent link: [missing](../missing-agent-doc.md)\n",
+                encoding="utf-8",
+            )
+
+            res = run_cli(VALIDATE_SCRIPT, "--json", str(plugin_dir))
+            self.assertEqual(res.returncode, 1)
+            out = json.loads(res.stdout)
+            msgs = " | ".join(f["message"] for f in out["findings"])
+            self.assertIn("github", msgs)
+            self.assertIn("author.email", msgs)
+            self.assertIn("24000 bytes", msgs)
+            self.assertIn("inheritCustomizations", msgs)
+            self.assertIn("excludeDefaultComponents", msgs)
+            self.assertIn("docs/missing.md", msgs)
+            self.assertIn("nope.md", msgs)
+            self.assertIn("../missing-agent-doc.md", msgs)
+
+    def test_antigravity_plugin_subdir_manifest_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = create_minimal_valid_plugin(Path(tmp))
+            subdir = plugin_dir / ".antigravity-plugin"
+            subdir.mkdir()
+            valid_manifest = (plugin_dir / "plugin.json").read_text(encoding="utf-8")
+            (subdir / "plugin.json").write_text(valid_manifest, encoding="utf-8")
+            # Break root plugin.json to prove .antigravity-plugin/plugin.json takes precedence
+            (plugin_dir / "plugin.json").write_text("{invalid json", encoding="utf-8")
+
+            res = run_cli(VALIDATE_SCRIPT, "--strict", "--json", str(plugin_dir))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            out = json.loads(res.stdout)
+            self.assertTrue(out["valid"])
+
 
 class TestAuditJaxProject(unittest.TestCase):
     def test_help_flag(self) -> None:
@@ -466,7 +552,7 @@ class TestAuditJaxProject(unittest.TestCase):
             by_rule = {
                 item["rule_id"]: item["recommendation"] for item in data["findings"]
             }
-            self.assertIn("llm-d 1.0", by_rule["DEPS-002"])
+            self.assertIn("llm-d 1.1", by_rule["DEPS-002"])
             self.assertIn("TorchTPU", by_rule["API-001"])
             self.assertIn("XLA Serving Engine (XSE", by_rule["API-007"])
             self.assertIn("Direct PJRT C API", by_rule["API-007"])
@@ -502,18 +588,24 @@ class TestAuditJaxProject(unittest.TestCase):
                 "[project]\n"
                 'name = "modern-jax-2026"\n'
                 'version = "0.1.0"\n'
+                'requires-python = ">=3.12"\n'
                 "dependencies = [\n"
-                '  "jax>=0.12.1",\n'
+                '  "jax>=0.12.2",\n'
                 '  "flax>=0.12.12",\n'
                 '  "optax>=0.2.9",\n'
-                '  "orbax-checkpoint>=0.11.40",\n'
-                '  "grain>=0.2.18",\n'
-                '  "qwix>=0.1.9",\n'
-                "]\n",
+                '  "orbax-checkpoint>=0.12.13",\n'
+                '  "grain>=0.2.19",\n'
+                '  "qwix>=0.1.10",\n'
+                "]\n\n"
+                "[tool.pyrefly]\n"
+                'project-includes = ["train.py"]\n\n'
+                "[tool.ruff.lint]\n"
+                'ignore = ["F722", "E731", "E741"]\n',
                 encoding="utf-8",
             )
             (repo / "train.py").write_text(
                 "import jax\n"
+                "import jax.executor\n"
                 "import jax.numpy as jnp\n"
                 "from jax import export\n"
                 "from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P\n"
@@ -522,22 +614,26 @@ class TestAuditJaxProject(unittest.TestCase):
                 "import orbax.checkpoint.v1 as ocp\n"
                 "import grain.python as grain\n"
                 "import chex\n"
+                "import torch_tpu\n"
                 "import torchax\n"
                 "import tpu_sync_jax\n"
+                "import xla_saved_model\n"
+                "from beartype import beartype\n"
                 "from jaxtyping import Array, Float, jaxtyped\n\n"
                 "class MLP(nnx.Module):\n"
                 "    def __init__(self, rngs: nnx.Rngs):\n"
                 "        self.linear = nnx.Linear(8, 8, rngs=rngs)\n\n"
                 "@jax.jit\n"
-                "@jaxtyped\n"
+                "@jaxtyped(typechecker=beartype)\n"
                 "def forward(x: Float[Array, 'b d']) -> Float[Array, 'b d']:\n"
                 "    return x\n\n"
                 "def run_modern() -> None:\n"
                 "    mesh = jax.make_mesh((2,), ('dp',), axis_types=(AxisType.Explicit,))\n"
                 "    key = jax.random.key(42)\n"
-                "    ref = jax.new_ref(jnp.zeros((4,)))\n"
+                "    ref = jax.new_ref(jnp.zeros((4,)), grad=False, reread=True)\n"
                 "    jax.debug.callback(lambda v: None, ref[...])\n"
-                "    _ = (jax.jit, jax.shard_map, jax.pallas, jax.ffi, export, key, mesh)\n"
+                "    _ = (jax.jit, jax.shard_map, jax.pallas, jax.ffi, jax.executor, export, key, mesh)\n"
+                "    _ = (jax.execution_options, jax.lax.dot_general_ext, torch_tpu, xla_saved_model)\n"
                 "    _ = (Mesh, NamedSharding, P, optax, ocp, grain, chex, torchax, tpu_sync_jax)\n",
                 encoding="utf-8",
             )
@@ -559,6 +655,9 @@ class TestAuditJaxProject(unittest.TestCase):
                 "jax.pallas",
                 "jax.shard_map",
                 "jax.ffi",
+                "jax.executor",
+                "jax.execution_options",
+                "jax.lax.dot_general_ext",
                 "jax.new_ref",
                 "jax.random.key",
                 "jax.debug.callback",
@@ -567,25 +666,115 @@ class TestAuditJaxProject(unittest.TestCase):
                 "jax.make_mesh",
                 "AxisType.Explicit",
                 "jaxtyping",
+                "beartype",
+                "pyrefly",
+                "ruff",
                 "chex",
+                "torch_tpu",
                 "torchax",
                 "tpu_sync",
+                "xla_saved_model",
             ):
                 self.assertIn(signal, data["modern_signals"])
 
-            # Also verify dependency-file detection for chex, torchax, and tpu-sync
+            # Also verify dependency-file detection for chex, torchax, tpu-sync, ty, pyrefly, ruff
             deps_only = Path(tmp) / "deps_only"
             deps_only.mkdir()
             (deps_only / "requirements.txt").write_text(
-                "chex>=0.1.90\ntorchax>=0.0.10\ntpu-sync-jax>=0.1.0\n",
+                "chex>=0.1.90\ntorchax>=0.0.10\ntpu-sync-jax>=0.1.1\n"
+                "torch-tpu>=0.3.0\nxla-saved-model>=0.0.13\nty>=1.5.0\n",
                 encoding="utf-8",
             )
             deps_res = run_cli(AUDIT_SCRIPT, str(deps_only), "--json")
             self.assertEqual(deps_res.returncode, 0, deps_res.stderr)
             deps_data = json.loads(deps_res.stdout)
             self.assertEqual(deps_data["findings"], [])
-            for signal in ("chex", "torchax", "tpu_sync"):
+            for signal in (
+                "chex",
+                "torchax",
+                "tpu_sync",
+                "torch_tpu",
+                "xla_saved_model",
+                "ty",
+            ):
                 self.assertIn(signal, deps_data["modern_signals"])
+
+    def test_late_2026_new_rules_and_multiline_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "stale-late-2026"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "pytype>=2024.10.11",\n'
+                '  "torch-xla>=2.5.0",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (repo / "triton_and_flags.py").write_text(
+                "from __future__ import annotations\n"
+                "import jax\n"
+                "import jaxlib.triton\n"
+                "import torch_xla.core.xla_model as xm\n"
+                "from jax.experimental import thunky\n"
+                "from jax.experimental.pallas import triton as pltriton\n"
+                "import flax.linen as nn\n"
+                "from beartype import beartype\n"
+                "from jaxtyping import Array, Float, jaxtyped\n\n"
+                'jax.config.update("jax_use_simplified_jaxpr_constants", True)\n'
+                "layer = (\n"
+                "    nn.\n"
+                "    Dense(8)\n"
+                ")\n\n"
+                "@jax.jit\n"
+                "@jaxtyped(typechecker=beartype)\n"
+                "def bad_future_ann(x: Float[Array, 'b d']) -> Float[Array, 'b d']:\n"
+                "    _ = jax.lax.psend(x, axis_name='p', perm=[(0, 1)])\n"
+                "    return jax.lax.precv(x, axis_name='p', perm=[(0, 1)])\n",
+                encoding="utf-8",
+            )
+            (repo / "launch.sh").write_text(
+                'export JAX_FLAGS="--jax_accurate_default_erfc=true"\n',
+                encoding="utf-8",
+            )
+
+            res = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            rule_ids = [f["rule_id"] for f in data["findings"]]
+            for expected_rule in (
+                "DEPS-002",
+                "DEPS-004",
+                "API-008",
+                "API-012",
+                "API-013",
+                "API-014",
+                "API-015",
+                "IDIOM-004",
+            ):
+                self.assertIn(expected_rule, rule_ids, data["findings"])
+
+            # pallas.triton must map to API-012 (removed Triton), NOT API-003 or modern jax.pallas
+            self.assertNotIn("API-003", rule_ids)
+            self.assertNotIn("jax.pallas", data["modern_signals"])
+
+            # Multiline `nn.\nDense(8)` must emit only 2 API-008 findings total:
+            # 1 for `import flax.linen as nn` and 1 for `nn.\nDense`, never duplicate child chain hits
+            api_008_hits = [f for f in data["findings"] if f["rule_id"] == "API-008"]
+            self.assertEqual(len(api_008_hits), 2, api_008_hits)
+
+            recs_by_rule: dict[str, str] = {}
+            for item in data["findings"]:
+                recs_by_rule.setdefault(item["rule_id"], item["recommendation"])
+            self.assertIn("pyrefly", recs_by_rule["DEPS-002"].lower())
+            self.assertIn("torch_tpu", recs_by_rule["DEPS-004"])
+            self.assertIn("jax.pallas.mosaic_gpu", recs_by_rule["API-012"])
+            self.assertIn("jax.executor", recs_by_rule["API-013"])
+            self.assertIn("ppermute", recs_by_rule["API-014"])
+            self.assertIn("jax_embedded_constants_max_bytes", recs_by_rule["API-015"])
+            self.assertIn("__future__", recs_by_rule["IDIOM-004"])
 
     def test_idiom_rules_positive_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -892,13 +1081,13 @@ class TestFetchJaxDocs(unittest.TestCase):
             {
                 "info": {
                     "name": "jax",
-                    "version": "0.12.1",
+                    "version": "0.12.2",
                     "summary": "Differentiate, compile, and transform Numpy code.",
-                    "requires_python": ">=3.11",
+                    "requires_python": ">=3.12",
                     "home_page": "https://github.com/jax-ml/jax",
                 },
                 "releases": {
-                    "0.12.1": [{"upload_time_iso_8601": "2026-11-10T08:00:00Z"}]
+                    "0.12.2": [{"upload_time_iso_8601": "2026-12-21T08:00:00Z"}]
                 },
             }
         ).encode("utf-8")
@@ -913,9 +1102,49 @@ class TestFetchJaxDocs(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(mock_urlopen.call_count, 1)
             out = buf.getvalue()
-            self.assertIn("Latest version: 0.12.1", out)
-            self.assertIn("Uploaded: 2026-11-10T08:00:00Z", out)
+            self.assertIn("Latest version: 0.12.2", out)
+            self.assertIn("Uploaded: 2026-12-21T08:00:00Z", out)
             self.assertNotIn("WARNING:", out)
+
+    def test_atom_feed_formatting_and_new_pypi_warnings(self) -> None:
+        mod = load_fetch_jax_docs_module()
+        atom_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<feed xmlns="http://www.w3.org/2005/Atom">'
+            b"  <title>Release notes from qwix</title>"
+            b"  <entry>"
+            b"    <title>v0.1.10</title>"
+            b"    <updated>2026-12-15T10:00:00Z</updated>"
+            b'    <link rel="alternate" href="https://github.com/google/qwix/releases/tag/v0.1.10"/>'
+            b'    <content type="html">&lt;p&gt;Added QtProvider enhancements.&lt;/p&gt;'
+            b"&lt;script&gt;evil_atom()&lt;/script&gt;</content>"
+            b"  </entry>"
+            b"</feed>"
+        )
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_make_mock_http_response(
+                atom_xml, content_type="application/atom+xml"
+            ),
+        ) as mock_urlopen:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.handle_changelog(
+                    "qwix", dry_run=False, max_chars=2000, timeout=5.0
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_urlopen.call_count, 1)
+            out = buf.getvalue()
+            self.assertIn("v0.1.10", out)
+            self.assertIn("https://github.com/google/qwix/releases/tag/v0.1.10", out)
+            self.assertIn("Added QtProvider enhancements.", out)
+            self.assertNotIn("evil_atom()", out)
+
+        for pkg, expected_hint in (("pytype", "pyrefly"), ("torch-xla", "torch_tpu")):
+            dry = run_cli(FETCH_SCRIPT, "--pypi", pkg, "--dry-run")
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("WARNING:", dry.stdout)
+            self.assertIn(expected_hint, dry.stdout)
 
     def test_handle_source_and_changelog_mocked_http(self) -> None:
         mod = load_fetch_jax_docs_module()

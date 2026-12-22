@@ -50,17 +50,23 @@ SEVERITY_ORDER = {"error": 3, "warning": 2, "info": 1}
 RULE_RECOMMENDATIONS = {
     "DEPS-001": (
         "Do not rely on the frozen jax-ai-stack metapackage (pinned at 2025.10.28 / "
-        "jax==0.8.0). Pin individual packages explicitly (e.g., jax>=0.12.1, "
-        "flax>=0.12.12, optax>=0.2.9, orbax-checkpoint>=0.11.40, grain>=0.2.18)."
+        "jax==0.8.0). Pin individual packages explicitly (e.g., jax>=0.12.2, "
+        "flax>=0.12.12, optax>=0.2.9, orbax-checkpoint>=0.12.13, grain>=0.2.19)."
     ),
     "DEPS-002": (
-        "Package is deprecated/EOL in 2026. Replace jaxopt -> optax or optimistix; "
-        "jetstream -> vllm-jax, sglang-jax, or llm-d 1.0; trax/objax/elegy -> flax.nnx, "
-        "equinox, or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx."
+        "Package is deprecated/EOL in 2026. Replace pytype -> pyrefly (default), "
+        "pyright/basedpyright, or ty; jaxopt -> optax or optimistix; jetstream -> "
+        "vllm-jax, sglang-jax, or llm-d 1.1; trax/objax/elegy -> flax.nnx, equinox, "
+        "or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx."
     ),
     "DEPS-003": (
         "dm-haiku / haiku is in maintenance mode. Use Flax NNX (flax.nnx) or "
         "Equinox for new models."
+    ),
+    "DEPS-004": (
+        "PyTorch/XLA (torch-xla / torch_xla) is deprecated on Cloud TPU (Oct 2026). "
+        "Migrate to TorchTPU (torch_tpu) to stay 100% PyTorch on TPUs, torchax for "
+        "staged porting, or native JAX."
     ),
     "API-001": (
         "Hugging Face transformers v5 (Dec 2025) removed all Flax* classes. "
@@ -91,7 +97,7 @@ RULE_RECOMMENDATIONS = {
     "API-007": (
         "jax2tf -> TF Serving is a legacy serving path (TensorFlow 2.21 entered "
         "maintenance mode in March 2026). Prefer XLA Serving Engine (XSE, "
-        "openxla/xla-serving; formerly NSE) + Orbax Serialization or Direct PJRT C API "
+        "openxla/xla-serving; xla-saved-model) + Orbax Serialization or Direct PJRT C API "
         "for servers, and Qwix ODML + LiteRT (ML Drift) or StableHLO -> IREE for edge."
     ),
     "API-008": (
@@ -110,6 +116,24 @@ RULE_RECOMMENDATIONS = {
         "jax.experimental.export is deprecated. Migrate to top-level jax.export "
         "for portable StableHLO bytecode serialization (calling convention v10)."
     ),
+    "API-012": (
+        "Pallas Triton backend (jax.experimental.pallas.triton / jax.pallas.triton) "
+        "and jaxlib.triton were removed in JAX 0.12.2. Migrate GPU Pallas kernels to "
+        "jax.pallas.mosaic_gpu or official Triton bindings via jax_triton."
+    ),
+    "API-013": (
+        "jax.experimental.thunky was promoted to top-level jax.executor in JAX 0.12.2 "
+        "and is deprecated. Import and use jax.executor instead."
+    ),
+    "API-014": (
+        "jax.lax.psend and jax.lax.precv were deprecated in JAX 0.12 for removal. "
+        "Use jax.shard_map collectives such as jax.lax.ppermute, all_to_all, or psum_scatter."
+    ),
+    "API-015": (
+        "jax_use_simplified_jaxpr_constants and jax_accurate_default_erfc were removed "
+        "in JAX 0.12.2. Use jax_embedded_constants_max_bytes=-1 to embed constants in "
+        "HLO, and remove legacy erfc toggles."
+    ),
     "IDIOM-001": (
         "Host sync or print() directly inside a @jit-decorated function stalls async "
         "device dispatch or executes only at trace time (J-ASYNC-HOTPATH, J-JAX-SHAPED). "
@@ -127,12 +151,28 @@ RULE_RECOMMENDATIONS = {
         "(J-STRONG-TYPES). Place @jax.jit outermost above @jaxtyped so shape checks "
         "execute once at trace time with zero runtime overhead."
     ),
+    "IDIOM-004": (
+        "from __future__ import annotations stringifies annotations and breaks "
+        "runtime/trace-time jaxtyping checks on PyTrees and dataclasses (J-STRONG-TYPES). "
+        "Remove __future__.annotations in jaxtyping-checked modules (Python 3.12-3.14)."
+    ),
 }
 
 EOL_PACKAGES = frozenset(
-    {"jaxopt", "jetstream", "trax", "objax", "elegy", "t5x", "paxml", "praxis"}
+    {
+        "jaxopt",
+        "jetstream",
+        "pytype",
+        "trax",
+        "objax",
+        "elegy",
+        "t5x",
+        "paxml",
+        "praxis",
+    }
 )
 HAIKU_PACKAGES = frozenset({"dm-haiku", "haiku"})
+DEPRECATED_TPU_TORCH_PACKAGES = frozenset({"torch-xla"})
 
 MODERN_DEPENDENCY_PACKAGES = {
     "flax": None,
@@ -144,13 +184,20 @@ MODERN_DEPENDENCY_PACKAGES = {
     "qwix": "qwix",
     "tokamax": "tokamax",
     "vllm-jax": "vllm_jax",
+    "vllm-tpu": "vllm_jax",
     "google-tunix": "tunix",
     "diffrax": "diffrax",
     "optimistix": "optimistix",
     "lineax": "lineax",
     "jaxtyping": "jaxtyping",
+    "beartype": "beartype",
+    "pyrefly": "pyrefly",
+    "ruff": "ruff",
+    "ty": "ty",
     "chex": "chex",
     "torchax": "torchax",
+    "torch-tpu": "torch_tpu",
+    "xla-saved-model": "xla_saved_model",
     "tpu-sync": "tpu_sync",
     "tpu-sync-jax": "tpu_sync",
     "tpu-sync-torch": "tpu_sync",
@@ -260,6 +307,17 @@ def check_dependency_spec(
                 recommendation=RULE_RECOMMENDATIONS["DEPS-003"],
             )
         )
+    elif pkg in DEPRECATED_TPU_TORCH_PACKAGES:
+        findings.append(
+            Finding(
+                rule_id="DEPS-004",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_spec.strip(),
+                recommendation=RULE_RECOMMENDATIONS["DEPS-004"],
+            )
+        )
     elif pkg in MODERN_DEPENDENCY_PACKAGES:
         sig = MODERN_DEPENDENCY_PACKAGES[pkg]
         if sig:
@@ -333,6 +391,9 @@ def audit_pyproject_toml(
     else:
         data = None
 
+    for match in re.finditer(r"^\s*\[tool\.(pyrefly|ruff|ty)(?:\.|\])", text, re.M):
+        modern_signals.add(match.group(1))
+
     if not isinstance(data, dict):
         for line_no, spec in _extract_pyproject_deps_fallback(text):
             check_dependency_spec(spec, rel_file, line_no, findings, modern_signals)
@@ -365,6 +426,9 @@ def audit_pyproject_toml(
 
     tool = data.get("tool")
     if isinstance(tool, dict):
+        for tool_sig in ("pyrefly", "ruff", "ty"):
+            if tool_sig in tool:
+                modern_signals.add(tool_sig)
         poetry = tool.get("poetry")
         if isinstance(poetry, dict):
             for key in ("dependencies", "dev-dependencies"):
@@ -517,12 +581,32 @@ def _check_canonical_symbol(
         modern_signals.add("orbax")
     elif symbol == "grain" or symbol.startswith("grain."):
         modern_signals.add("grain")
-    elif symbol == "jax.pallas" or symbol.startswith("jax.pallas."):
+    elif (symbol == "jax.pallas" or symbol.startswith("jax.pallas.")) and not (
+        symbol == "jax.pallas.triton" or symbol.startswith("jax.pallas.triton.")
+    ):
         modern_signals.add("jax.pallas")
     elif symbol == "jax.shard_map" or symbol.startswith("jax.shard_map."):
         modern_signals.add("jax.shard_map")
     elif symbol == "jax.export" or symbol.startswith("jax.export."):
         modern_signals.add("jax.export")
+    elif symbol == "jax.executor" or symbol.startswith("jax.executor."):
+        modern_signals.add("jax.executor")
+    elif symbol == "jax.execution_options" or symbol.startswith(
+        "jax.execution_options."
+    ):
+        modern_signals.add("jax.execution_options")
+    elif symbol in {
+        "jax.lax.dot_general_ext",
+        "jax.lax.BlockScaling",
+        "jax.lax.StructuredSparsity",
+    } or symbol.startswith(
+        (
+            "jax.lax.dot_general_ext.",
+            "jax.lax.BlockScaling.",
+            "jax.lax.StructuredSparsity.",
+        )
+    ):
+        modern_signals.add("jax.lax.dot_general_ext")
     elif symbol == "qwix" or symbol.startswith("qwix."):
         modern_signals.add("qwix")
     elif symbol == "tokamax" or symbol.startswith("tokamax."):
@@ -531,24 +615,46 @@ def _check_canonical_symbol(
         modern_signals.add("vllm_jax")
     elif symbol == "jax.ffi" or symbol.startswith("jax.ffi."):
         modern_signals.add("jax.ffi")
-    elif symbol in {"jax.new_ref", "jax.ref"} or symbol.startswith("jax.ref."):
+    elif symbol in {"jax.new_ref", "jax.ref"} or symbol.startswith(
+        ("jax.new_ref.", "jax.ref.")
+    ):
         modern_signals.add("jax.new_ref")
-    elif symbol == "jax.random.key":
+    elif symbol == "jax.random.key" or symbol.startswith("jax.random.key."):
         modern_signals.add("jax.random.key")
-    elif symbol == "jax.debug.callback":
+    elif symbol == "jax.debug.callback" or symbol.startswith("jax.debug.callback."):
         modern_signals.add("jax.debug.callback")
-    elif symbol == "jax.sharding.NamedSharding":
+    elif symbol == "jax.sharding.NamedSharding" or symbol.startswith(
+        "jax.sharding.NamedSharding."
+    ):
         modern_signals.add("NamedSharding")
-    elif symbol in {"jax.make_mesh", "jax.sharding.make_mesh"}:
+    elif symbol in {"jax.make_mesh", "jax.sharding.make_mesh"} or symbol.startswith(
+        ("jax.make_mesh.", "jax.sharding.make_mesh.")
+    ):
         modern_signals.add("jax.make_mesh")
-    elif symbol in {"jax.sharding.AxisType.Explicit", "jax.AxisType.Explicit"}:
+    elif symbol in {
+        "jax.sharding.AxisType.Explicit",
+        "jax.AxisType.Explicit",
+    } or symbol.startswith(
+        ("jax.sharding.AxisType.Explicit.", "jax.AxisType.Explicit.")
+    ):
         modern_signals.add("AxisType.Explicit")
     elif symbol == "jaxtyping" or symbol.startswith("jaxtyping."):
         modern_signals.add("jaxtyping")
+    elif symbol == "beartype" or symbol.startswith("beartype."):
+        modern_signals.add("beartype")
+    elif symbol == "pyrefly" or symbol.startswith("pyrefly."):
+        modern_signals.add("pyrefly")
     elif symbol == "chex" or symbol.startswith("chex."):
         modern_signals.add("chex")
     elif symbol == "torchax" or symbol.startswith("torchax."):
         modern_signals.add("torchax")
+    elif symbol == "torch_tpu" or symbol.startswith("torch_tpu."):
+        modern_signals.add("torch_tpu")
+    elif symbol in {
+        "xla_saved_model",
+        "xla_saved_model_runner",
+    } or symbol.startswith(("xla_saved_model.", "xla_saved_model_runner.")):
+        modern_signals.add("xla_saved_model")
     elif symbol in {"tpu_sync", "tpu_sync_jax", "tpu_sync_torch"} or symbol.startswith(
         ("tpu_sync.", "tpu_sync_jax.", "tpu_sync_torch.")
     ):
@@ -585,6 +691,27 @@ def _check_canonical_symbol(
                 line=line_no,
                 match=raw_match,
                 recommendation=RULE_RECOMMENDATIONS["API-002"],
+            )
+        )
+    elif symbol in {
+        "jax.experimental.pallas.triton",
+        "jax.pallas.triton",
+        "jaxlib.triton",
+    } or symbol.startswith(
+        (
+            "jax.experimental.pallas.triton.",
+            "jax.pallas.triton.",
+            "jaxlib.triton.",
+        )
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-012",
+                severity="error",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-012"],
             )
         )
     elif symbol == "jax.experimental.pallas" or symbol.startswith(
@@ -626,6 +753,32 @@ def _check_canonical_symbol(
                 recommendation=RULE_RECOMMENDATIONS["API-011"],
             )
         )
+    elif symbol == "jax.experimental.thunky" or symbol.startswith(
+        "jax.experimental.thunky."
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-013",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-013"],
+            )
+        )
+    elif symbol in {"jax.lax.psend", "jax.lax.precv"} or symbol.startswith(
+        ("jax.lax.psend.", "jax.lax.precv.")
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-014",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-014"],
+            )
+        )
     elif symbol == "jax.pmap" or symbol.startswith("jax.pmap."):
         findings.append(
             Finding(
@@ -664,7 +817,7 @@ def _check_canonical_symbol(
                 recommendation=RULE_RECOMMENDATIONS["API-008"],
             )
         )
-    elif symbol == "jax.random.PRNGKey":
+    elif symbol == "jax.random.PRNGKey" or symbol.startswith("jax.random.PRNGKey."):
         findings.append(
             Finding(
                 rule_id="API-009",
@@ -721,6 +874,17 @@ def _check_import_pkg_deprecations(
                 recommendation=RULE_RECOMMENDATIONS["DEPS-003"],
             )
         )
+    elif norm in DEPRECATED_TPU_TORCH_PACKAGES:
+        findings.append(
+            Finding(
+                rule_id="DEPS-004",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["DEPS-004"],
+            )
+        )
 
 
 def _is_legacy_partitioner_flag_string(value: str) -> bool:
@@ -734,6 +898,19 @@ def _is_legacy_partitioner_flag_string(value: str) -> bool:
     if re.fullmatch(r"\s*gspmd\s*", value, re.I):
         return True
     return False
+
+
+def _is_removed_0122_flag_string(value: str) -> bool:
+    """Detect configuration flags removed in JAX 0.12.2."""
+    if len(value) > 160:
+        return False
+    return bool(
+        re.search(
+            r"(?:jax_use_simplified_jaxpr_constants|jax_accurate_default_erfc)",
+            value,
+            re.I,
+        )
+    )
 
 
 JIT_DECORATOR_SYMBOLS = frozenset(
@@ -957,6 +1134,8 @@ def audit_python_file(
 
     doc_ids = _docstring_node_ids(tree)
     aliases: dict[str, str] = {}
+    future_annotations_line: int | None = None
+    uses_runtime_jaxtyping = False
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -980,47 +1159,81 @@ def audit_python_file(
             if node.level != 0 or not node.module:
                 continue
             mod = node.module
+            if mod == "__future__":
+                for alias in node.names:
+                    if alias.name == "annotations" and future_annotations_line is None:
+                        future_annotations_line = node.lineno
+                continue
             top = mod.split(".", 1)[0]
             _check_import_pkg_deprecations(
                 top, f"from {mod} import ...", rel_file, node.lineno, findings
             )
-            _check_canonical_symbol(
-                mod, f"from {mod} import ...", rel_file, node.lineno, findings, modern_signals
+            non_star_names = [a.name for a in node.names if a.name != "*"]
+            skip_parent_pallas_check = (
+                mod in {"jax.experimental.pallas", "jax.pallas"}
+                and bool(non_star_names)
+                and all(
+                    name == "triton" or name.startswith("triton.")
+                    for name in non_star_names
+                )
             )
+            if not skip_parent_pallas_check:
+                _check_canonical_symbol(
+                    mod,
+                    f"from {mod} import ...",
+                    rel_file,
+                    node.lineno,
+                    findings,
+                    modern_signals,
+                )
             for alias in node.names:
                 if alias.name == "*":
                     continue
                 full = f"{mod}.{alias.name}"
                 local = alias.asname or alias.name
                 aliases[local] = full
+                if full in {"jaxtyping.jaxtyped", "jaxtyping.install_import_hook"}:
+                    uses_runtime_jaxtyping = True
                 raw_stmt = f"from {mod} import {alias.name}"
                 _check_canonical_symbol(
                     full, raw_stmt, rel_file, node.lineno, findings, modern_signals
                 )
 
+    resolved_attr_children: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and _resolve_attr_chain(node, aliases):
+            resolved_attr_children.add(id(node.value))
+
+    removed_flag_re = re.compile(
+        r"(?:jax_use_simplified_jaxpr_constants|jax_accurate_default_erfc)", re.I
+    )
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             resolved = _resolve_attr_chain(node, aliases)
-            if resolved:
-                _check_canonical_symbol(
-                    resolved,
-                    ast.unparse(node) if hasattr(ast, "unparse") else resolved,
-                    rel_file,
-                    node.lineno,
-                    findings,
-                    modern_signals,
-                )
-            elif node.attr == "register_custom_call_target":
-                findings.append(
-                    Finding(
-                        rule_id="API-010",
-                        severity="warning",
-                        file=rel_file,
-                        line=node.lineno,
-                        match=f"*.{node.attr}",
-                        recommendation=RULE_RECOMMENDATIONS["API-010"],
+            if resolved in {"jaxtyping.jaxtyped", "jaxtyping.install_import_hook"}:
+                uses_runtime_jaxtyping = True
+            if id(node) not in resolved_attr_children:
+                if resolved:
+                    _check_canonical_symbol(
+                        resolved,
+                        ast.unparse(node) if hasattr(ast, "unparse") else resolved,
+                        rel_file,
+                        node.lineno,
+                        findings,
+                        modern_signals,
                     )
-                )
+                elif node.attr == "register_custom_call_target":
+                    findings.append(
+                        Finding(
+                            rule_id="API-010",
+                            severity="warning",
+                            file=rel_file,
+                            line=node.lineno,
+                            match=f"*.{node.attr}",
+                            recommendation=RULE_RECOMMENDATIONS["API-010"],
+                        )
+                    )
             if re.search(
                 r"(?:jax_use_shardy_partitioner|use_gspmd|enable_gspmd)", node.attr, re.I
             ):
@@ -1034,8 +1247,21 @@ def audit_python_file(
                         recommendation=RULE_RECOMMENDATIONS["API-006"],
                     )
                 )
+            elif removed_flag_re.search(node.attr):
+                findings.append(
+                    Finding(
+                        rule_id="API-015",
+                        severity="error",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=node.attr,
+                        recommendation=RULE_RECOMMENDATIONS["API-015"],
+                    )
+                )
 
         elif isinstance(node, ast.Name):
+            if node.id in {"jaxtyped", "install_import_hook"}:
+                uses_runtime_jaxtyping = True
             if node.id == "register_custom_call_target":
                 findings.append(
                     Finding(
@@ -1047,7 +1273,7 @@ def audit_python_file(
                         recommendation=RULE_RECOMMENDATIONS["API-010"],
                     )
                 )
-            elif node.id in aliases:
+            elif node.id in aliases and id(node) not in resolved_attr_children:
                 _check_canonical_symbol(
                     aliases[node.id],
                     node.id,
@@ -1069,6 +1295,17 @@ def audit_python_file(
                         recommendation=RULE_RECOMMENDATIONS["API-006"],
                     )
                 )
+            elif removed_flag_re.search(node.id):
+                findings.append(
+                    Finding(
+                        rule_id="API-015",
+                        severity="error",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=node.id,
+                        recommendation=RULE_RECOMMENDATIONS["API-015"],
+                    )
+                )
 
         elif isinstance(node, ast.keyword) and node.arg:
             if re.search(
@@ -1082,6 +1319,17 @@ def audit_python_file(
                         line=node.lineno,
                         match=f"{node.arg}=...",
                         recommendation=RULE_RECOMMENDATIONS["API-006"],
+                    )
+                )
+            elif removed_flag_re.search(node.arg):
+                findings.append(
+                    Finding(
+                        rule_id="API-015",
+                        severity="error",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=f"{node.arg}=...",
+                        recommendation=RULE_RECOMMENDATIONS["API-015"],
                     )
                 )
 
@@ -1101,6 +1349,29 @@ def audit_python_file(
                         recommendation=RULE_RECOMMENDATIONS["API-006"],
                     )
                 )
+            elif _is_removed_0122_flag_string(node.value):
+                findings.append(
+                    Finding(
+                        rule_id="API-015",
+                        severity="error",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=node.value.strip(),
+                        recommendation=RULE_RECOMMENDATIONS["API-015"],
+                    )
+                )
+
+    if future_annotations_line is not None and uses_runtime_jaxtyping:
+        findings.append(
+            Finding(
+                rule_id="IDIOM-004",
+                severity="warning",
+                file=rel_file,
+                line=future_annotations_line,
+                match="from __future__ import annotations with runtime jaxtyping",
+                recommendation=RULE_RECOMMENDATIONS["IDIOM-004"],
+            )
+        )
 
     _check_jit_idioms(tree, aliases, rel_file, findings)
 
@@ -1108,7 +1379,7 @@ def audit_python_file(
 def audit_config_flags(
     path: Path, rel_file: str, findings: list[Finding]
 ) -> None:
-    """Scan non-Python config/shell files for retired Shardy/GSPMD flags."""
+    """Scan non-Python config/shell files for retired or removed JAX flags."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1118,12 +1389,15 @@ def audit_config_flags(
         r"""["']\s*gspmd\s*["']|[:=]\s*gspmd\b)""",
         re.I,
     )
+    removed_0122_pat = re.compile(
+        r"(?:jax_use_simplified_jaxpr_constants|jax_accurate_default_erfc)",
+        re.I,
+    )
     for line_no, raw in enumerate(text.splitlines(), start=1):
         stripped = raw.strip()
         if not stripped or stripped.startswith(("#", "//")):
             continue
-        m = flag_pat.search(stripped)
-        if m:
+        if flag_pat.search(stripped):
             findings.append(
                 Finding(
                     rule_id="API-006",
@@ -1132,6 +1406,17 @@ def audit_config_flags(
                     line=line_no,
                     match=stripped[:120],
                     recommendation=RULE_RECOMMENDATIONS["API-006"],
+                )
+            )
+        if removed_0122_pat.search(stripped):
+            findings.append(
+                Finding(
+                    rule_id="API-015",
+                    severity="error",
+                    file=rel_file,
+                    line=line_no,
+                    match=stripped[:120],
+                    recommendation=RULE_RECOMMENDATIONS["API-015"],
                 )
             )
 

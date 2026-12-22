@@ -14,17 +14,17 @@ license: Apache-2.0
 
 # JAX Kernels & Performance Engineering (2026)
 
-Optimize JAX 0.12.x workloads by following a **profile-first** workflow and descending the **Continuum of Abstraction** only when verified hardware metrics justify lower-level control.
+Optimize JAX `0.12.2+` workloads by following a **profile-first** workflow and descending the **Continuum of Abstraction** only when verified hardware metrics justify lower-level control.
 
 ## 1. Profile-First Discipline (Mandatory First Step)
 
 Never write a custom Pallas, CuTe DSL, or C++/CUDA FFI kernel without first capturing hardware telemetry:
 
-1. **XProf (`openxla.org/xprof`) & Ray on GKE Managed XProf (Nov 2026)**:
+1. **XProf (`xprof 2.24+`, `openxla.org/xprof`) & Ray on GKE Managed XProf (Nov 2026)**:
    - Co-designed TPU hooks capture traces at **< 1% overhead**; supplants legacy `tensorboard_plugin_profile`. Views: **Roofline**, **HLO Op Profile**, **Trace Viewer**, **HLO Graph**, **Memory**, and **Megascale Viewer**.
    - **Ray on GKE Observability**: Ray 2.56/2.58 + KubeRay 1.8 (`RayNodeEventForwarder`) forward K8s Pod/node faults and enable **on-demand JAX profiling on live Ray TPU workers**, opening shareable trace URLs directly in **GKE ML Diagnostics Managed XProf**.
-2. **NVIDIA JAX-Toolbox (`docs.nvidia.com/jax-toolbox/dev/llms.txt`) — GPU Deep Tuning**:
-   - Check `/llms.txt` and `.md` docs for CUDA 12.9–13.x flags, Hopper/Blackwell **NVFP4**, **AutoPGLE**, and `nsys-jax` / `ncu`. Always enable **persistent XLA compilation caching** (`JAX_ENABLE_COMPILATION_CACHE=yes`, `JAX_COMPILATION_CACHE_DIR`) for AutoPGLE handoff and sub-minute worker restarts.
+2. **NVIDIA JAX-Toolbox (`docs.nvidia.com/jax-toolbox/dev/llms.txt`) -- GPU Deep Tuning**:
+   - Check `/llms.txt` and `.md` docs for CUDA 12.9-13.x flags (`jax[cuda13]` default for Ampere+), Hopper/Blackwell **NVFP4**, **AutoPGLE**, and `nsys-jax` / `ncu`. Always enable **persistent XLA compilation caching** (`JAX_ENABLE_COMPILATION_CACHE=yes`, `JAX_COMPILATION_CACHE_DIR`) for AutoPGLE handoff and sub-minute worker restarts.
 
 ```python
 import jax
@@ -46,29 +46,29 @@ JAX_ENABLE_PGLE=yes python train.py && JAX_COMPILATION_CACHE_EXPECT_PGLE=yes nsy
 
 ```text
 Workload bottleneck identified in XProf / Managed XProf / nsys-jax?
- ├── NO (or unknown) ──▶ Stay High: JAX + XLA / Shardy + O1 + AutoPGLE
+ ├── NO (or unknown) ──▶ Stay High: JAX 0.12.2+ + XLA / Shardy + O1 + AutoPGLE
  └── YES ──▶ Is it a standard LLM/MoE/Attention op or quantization bottleneck?
-      ├── Quantization (PTQ/QAT/SR/ODML) ──────▶ Mid: Qwix (0.1.9) [+ AQT QT if quantized bwd]
-      ├── Standard SOTA Kernel (MoE/Attn/TopK) ─▶ Mid: Tokamax (openxla/tokamax)
+      ├── Quantization (PTQ/QAT/QT/SR/ODML) ───▶ Mid: Qwix (0.1.10+) [QtProvider / OdmlQatProvider]
+      ├── Standard SOTA Kernel (MoE/Attn/TopK) ─▶ Mid: Tokamax (0.0.19+, openxla.org/tokamax)
       └── Novel op, bespoke fusion, or existing C++/CUDA lib?
-           ├── TPU (TensorCore / SparseCore / CAE) or GPU ─▶ Low: jax.pallas (+ Fuser API)
-           ├── NVIDIA GPU Ampere/Hopper/Blackwell in Python ▶ Low: CuTe DSL (cutlass_call)
-           └── Existing C++/CUDA library / custom runtime ─▶ Low: jax.ffi (+ HiPrim)
+           ├── TPU (TensorCore / SparseCore / CAE) or GPU ─▶ Low: jax.pallas (mosaic_gpu on GPU)
+           ├── NVIDIA GPU Ampere/Hopper/Blackwell in Python ▶ Low: CuTe DSL (cutlass_call, 4.9+)
+           └── Existing C++/CUDA library / GPU Thunk splice ▶ Low: jax.ffi (+ HiPrim) / jax.executor
 ```
 
 | Layer | Technologies | When to Use |
 | :--- | :--- | :--- |
-| **High** | JAX 0.12.1 + XLA + Shardy | Default for all models; compiler fuses elementwise ops and schedules collectives (`jax_optimization_level="O1"`). |
-| **Mid** | **Tokamax** & **Qwix** | Drop-in autotuned MoE (`ragged_dot`), Splash/Paged/Ring Attention, MLA, Gated DeltaNet, TopK, and regex quantization + SR. |
-| **Low** | **`jax.pallas`**, **CuTe DSL**, **`jax.ffi`** | Explicit VMEM/SMEM/Shared-Memory tiling, SparseCore gathers, CAE collectives, warp specialization, or C++/CUDA bindings. |
+| **High** | JAX `0.12.2+` + XLA + Shardy | Default for all models; compiler fuses elementwise ops, schedules collectives (`jax_optimization_level="O1"`), and lowers `jax.lax.dot_general_ext` (`BlockScaling` / `StructuredSparsity`). |
+| **Mid** | **Tokamax (`0.0.19+`)** & **Qwix (`0.1.10+`)** | Drop-in autotuned MoE (`ragged_dot`), Splash/Paged/Ring Attention, MLA, Gated DeltaNet, TopK, and regex quantization + SR. |
+| **Low** | **`jax.pallas`**, **CuTe DSL**, **`jax.ffi`**, **`jax.executor`** | Explicit VMEM/SMEM/Shared-Memory tiling, SparseCore gathers, CAE collectives, warp specialization, C++/CUDA bindings, or XLA GPU `ThunkExecutor` splicing. |
 
 ## 3. Mid-Level Acceleration: Tokamax, Qwix & Stochastic Rounding
 
-- **Tokamax (`openxla/tokamax`)**: OpenXLA Pallas/PyTorch kernel suite (`ragged_dot`, `fused_moe`, `splash_attention`, `batched_rpa`, `mla`/`sparse_mla`, `causal_conv1d_gated_delta_rule`, SparseCore `topk`/`csa_gather`, `linear_softmax_xent_loss`, `@op_fusion.fuse` VMEM fusion) with `ArgSpecs` and `xplane_to_bound_args.py` autotuning.
-- **Qwix (`google/qwix` `0.1.9`)**: Intercepts `dot_general`, `einsum`, and `conv_general_dilated` via regex `QuantizationRule` without rewriting models (PTQ, QAT, QLoRA, KV-cache, ODML/LiteRT; native `int4`/`int8`/`fp8`, emulated `nf4`; dispatches to Tokamax). Use QT/AQT mode when true quantized backward passes are needed.
+- **Tokamax (`openxla/tokamax` `0.0.19+`, `openxla.org/tokamax`)**: OpenXLA Pallas/PyTorch kernel suite (`ragged_dot`, `fused_moe`, `splash_attention`, `batched_rpa`, `mla`/`sparse_mla`, `causal_conv1d_gated_delta_rule`, SparseCore `topk`/`csa_gather`, `linear_softmax_xent_loss`, `@op_fusion.fuse` VMEM fusion) with `ArgSpecs` and `xplane_to_bound_args.py` autotuning.
+- **Qwix (`google/qwix` `0.1.10+`)**: Intercepts `dot_general`, `einsum`, and `conv_general_dilated` via regex `QuantizationRule` without rewriting models (PTQ, QAT, QT, QLoRA, KV-cache, ODML/LiteRT; native `int4`/`int8`/`fp8`, emulated `nf4`; dispatches to Tokamax). On XLA, `qwix.QtProvider` runs **real quantized forward ops** with float STE backward (`bwd_qtype=None`, QAT) or **quantized forward + backward** (`QtRule(bwd_qtype=...)`, QT); only `qwix.OdmlQatProvider` inserts `FakeQuant` ops for static-range LiteRT fusion.
 - **Stochastic Rounding (SR) for Low-Precision Training (`FP8`/`INT8`/`INT4`/`FP4`/`NVFP4`)**:
   Round-to-Nearest (RTN) introduces systematic `O(N)` bias that vanishes small updates; SR gives `E[SR(x)] = x` (`O(sqrt(N))` unbiased random walk). Supported natively in **TPU MXUs** (via **Qwix**) and Blackwell **`NVFP4BlockScaling`** (auto backward SR).
-  - **3 Production Rules**: (1) **Training only** — always use deterministic **RTN** for inference; (2) **Gradient-norm triage** — vanishing grad norms indicate enabling SR, while exploding norms point to LR/scaling/stability bugs; (3) **Reproducibility** — seed globally with typed `jax.random.key(...)`.
+  - **3 Production Rules**: (1) **Training only** -- always use deterministic **RTN** for inference; (2) **Gradient-norm triage** -- vanishing grad norms indicate enabling SR, while exploding norms point to LR/scaling/stability bugs; (3) **Reproducibility** -- seed globally with typed `jax.random.key(...)`.
 - **Continuous Streaming Precision**: Keep **native BF16** (not FP8) in continuous real-time video/world-model streams to prevent cross-chunk quantization drift.
 
 ```python
@@ -85,30 +85,30 @@ def fused_moe_proj(x, rms_w, experts_w, group_sizes):
   return jax.nn.silu(out)
 ```
 
-## 4. Low-Level Kernels: `jax.pallas`, CuTe DSL, & `jax.ffi`
+## 4. Low-Level Kernels: `jax.pallas`, CuTe DSL, `jax.ffi` & `jax.executor`
 
-- **`jax.pallas` (top-level in JAX 0.12.1)**: TensorCore `jax.pallas.tpu` (`VMEM`/`SMEM`/`HBM` DMA pipelining via `pl.kernel` + `pltpu.emit_pipeline`), SparseCore `jax.pallas.tpu_sc` (`VectorSubcoreMesh`), **TPU 8i CAE** collectives (Pallas/Mosaic), `@fuser.fuse` VMEM prologue/epilogue fusion, and `jax.pallas.mosaic_gpu` (`plgpu.kernel`, TMA, 2CTA MMA).
-- **NVIDIA CuTe DSL (`nvidia-cutlass-dsl[cu13]`, CUTLASS 4.4+)**: Author `@cute.kernel` / `@cute.jit` in Python; invoke via `cutlass.jax.cutlass_call` with `jit`, `shard_map`, `vmap`, and `jax.export`.
-- **`jax.ffi` (`jax.ffi.ffi_call`, `register_ffi_target`)**: Typed C++/CUDA FFI replacing legacy XLA custom calls; wrap in `HiPrim` + `shard_map`. Keep numerical and domain logic inside JAX or the core C++/CUDA library—FFI handlers only validate/translate buffers, shapes, streams, and error status (`J-FFI-BOUNDARY`).
+- **`jax.pallas` (top-level in JAX `0.12.2+`; `pallas.triton` & `jaxlib.triton` removed)**: TensorCore `jax.pallas.tpu` (`VMEM`/`SMEM`/`HBM` DMA pipelining via `pl.kernel` + `pltpu.emit_pipeline`), SparseCore `jax.pallas.tpu_sc` (`VectorSubcoreMesh`), **TPU 8i CAE** collectives (Pallas/Mosaic), `@fuser.fuse` VMEM prologue/epilogue fusion, and `jax.pallas.mosaic_gpu` (`plgpu.kernel`, TMA, 2CTA MMA). Migrate any remaining Triton GPU Pallas kernels to `jax.pallas.mosaic_gpu` (or external `jax-triton`).
+- **NVIDIA CuTe DSL (`nvidia-cutlass-dsl[cu13]>=4.9.0`, CUTLASS 4.4+)**: Author `@cute.kernel` / `@cute.jit` in Python; invoke via `cutlass.jax.cutlass_call` with `jit`, `shard_map`, `vmap`, and `jax.export`.
+- **`jax.ffi` & `jax.executor` (`0.12.2+`)**: Typed C++/CUDA FFI (`jax.ffi.ffi_call`, `register_ffi_target`, including `float8_e5m3fnu` in `0.12.2`) replacing legacy XLA custom calls; wrap in `HiPrim` + `shard_map`. Use top-level **`jax.executor`** (promoted from `jax.experimental.thunky` in `0.12.2`) to author, inspect, and splice XLA GPU `ThunkExecutor` programs. Keep domain math out of FFI glue (`J-FFI-BOUNDARY`).
 - **Document Hardware & Compiler Constants (`J-DOCUMENTED-MAGIC`)**: Comment *why* Pallas `block_shape`/VMEM tile sizes, `XLA_FLAGS`, and quantization epsilons were chosen and what breaks if altered (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
 
 ## 5. Hardware Targeting Reference (Late 2026)
 
-| Accelerator | Precision & Key Specs | Primary Kernel / Optimization Path |
+| Accelerator | Availability, Precision & Key Specs | Primary Kernel / Optimization Path |
 | :--- | :--- | :--- |
-| **TPU v6e (Trillium)** | BF16 / INT8; 32 GB HBM; 2 SparseCores | `jax.pallas.tpu`, Tokamax `mosaic_tpu_v2`, Qwix `int8`/`int4` |
-| **TPU v7 Ironwood** | Native **FP8 MXU** + SR; 192 GB HBM; 2 SparseCores (4 phys); `TP=2` dual-chiplet | Tokamax FP8 + `splash_attention`, **VMEM pipelining**, `tpu_sc`, Qwix `fp8` |
-| **TPU 8t / 8tx (2026)** | **8t**: 9,600-chip 3D Torus, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs FP4, 6,528 GB/s HBM BW, Virgo Network, TPUDirect RDMA/Storage, Axion; **8tx**: confidential **5th Gen AMD EPYC** | Tokamax MoE/Attn, `tpu_sc`, Qwix SR (`fp8`/`int8`/`int4`) |
-| **TPU 8i / 8i Max (2026)** | **8i**: **`Boardfly`** (1,152 chips/Pod), 288 GB HBM, **384 MB SRAM**, 8,601 GB/s HBM BW, 10.1 PFLOPs FP4, **CAE (Pallas/Mosaic)**; **8i Max**: dual-chip (**2x compute/SRAM/HBM BW**) | Tokamax `batched_rpa` / MLA / fused MoE, CAE collectives, Qwix RTN inference |
-| **NVIDIA Hopper (SM 9.0)** | FP8 / BF16; TMA + WGMMA; NVLink4 | `jax_optimization_level="O1"`, `NCCL_NVLS_ENABLE=1`, Mosaic GPU, CuTe DSL |
-| **NVIDIA Blackwell (SM 10.0)** | **`NVFP4BlockScaling`** (auto backward SR + 16x16 RHT); 2CTA MMA | MaxText `te_nvfp4`, CuTe DSL, Mosaic GPU; command buffer for `FUSION,CUSTOM_CALL` |
+| **TPU v6e (Trillium)** | **GA**; BF16 / INT8; 32 GB HBM; 2 SparseCores | `jax.pallas.tpu`, Tokamax `mosaic_tpu_v2`, Qwix `int8`/`int4` |
+| **TPU7x Ironwood** | **GA (Mar 2026)**; Native **FP8 MXU** + SR; 192 GB HBM; 2 SparseCores (4 phys); `TP=2` dual-chiplet | Tokamax FP8 + `splash_attention`, **VMEM pipelining**, `tpu_sc`, Qwix `fp8` |
+| **TPU 8t / 8tx (2026)** | **Preview / Coming Soon**; **8t**: 9,600-chip 3D Torus, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs FP4, Virgo, TPUDirect; **8tx**: confidential **5th Gen AMD EPYC** | Tokamax MoE/Attn, `tpu_sc`, Qwix SR (`fp8`/`int8`/`int4`) |
+| **TPU 8i / 8i Max (2026)** | **Preview / Coming Soon**; **8i**: `Boardfly` (1,152 chips/Pod), 288 GB HBM, **384 MB SRAM**, **CAE**; **8i Max**: dual-chip (**2x compute/SRAM/HBM BW**) | Tokamax `batched_rpa` / MLA / fused MoE, CAE collectives, Qwix RTN inference |
+| **NVIDIA Hopper (SM 9.0)** | **GA**; FP8 / BF16; TMA + WGMMA; NVLink4 | `jax_optimization_level="O1"`, `NCCL_NVLS_ENABLE=1`, Mosaic GPU, CuTe DSL |
+| **NVIDIA Blackwell (SM 10.0)** | **GA**; **`NVFP4BlockScaling`** (auto backward SR + 16x16 RHT); 2CTA MMA | MaxText `te_nvfp4`, CuTe DSL, Mosaic GPU, `dot_general_ext`; command buffer `FUSION,CUSTOM_CALL` |
 
 ## 6. Anti-Pattern Checklist
 
-- **Never** write custom kernels before profiling in XProf / Managed XProf / `nsys-jax`, or skip persistent XLA compilation caching (`JAX_COMPILATION_CACHE_DIR`).
-- **Never** import `jax.experimental.pallas` or legacy XLA custom calls (`api_version=0`); use `jax.pallas` and `jax.ffi`.
+- **Never** write custom kernels before profiling in XProf (`2.24+`) / Managed XProf / `nsys-jax`, or skip persistent XLA compilation caching (`JAX_COMPILATION_CACHE_DIR`).
+- **Never** import `jax.experimental.pallas`, removed `jax.experimental.pallas.triton` / `jaxlib.triton`, deprecated `jax.experimental.thunky` (use `jax.executor`), or legacy XLA custom calls (`api_version=0`); use `jax.pallas`, `jax.pallas.mosaic_gpu`, `jax.executor`, and `jax.ffi`.
 - **Never** enable Stochastic Rounding during inference (use deterministic RTN), omit `jax.random.key(...)` seeding, or force FP8 on continuous real-time video streams (use native BF16).
-- **Never** set `CUDA_DEVICE_MAX_CONNECTIONS=1` on Blackwell, treat Qwix fake-quant QAT as quantized bwd speed, call `jax.jit` inside `fuser.Fusion`, or install `jax-ai-stack`.
+- **Never** set `CUDA_DEVICE_MAX_CONNECTIONS=1` on Blackwell, confuse Qwix `QtProvider` QAT (`bwd_qtype=None`, real quantized fwd + float STE bwd) with full QT (`bwd_qtype` quantized fwd+bwd) or ODML `FakeQuant` (`OdmlQatProvider`), call `jax.jit` inside `fuser.Fusion`, or install `jax-ai-stack`.
 - **Never** embed business/numerical logic inside `jax.ffi` translation glue (`J-FFI-BOUNDARY`) or leave hardware-coupled `XLA_FLAGS`, Pallas tile sizes, or quantization epsilons undocumented (`J-DOCUMENTED-MAGIC`).
 
 ## 7. Deep-Dive Reference Guides

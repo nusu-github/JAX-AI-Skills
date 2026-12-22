@@ -50,8 +50,17 @@ FORBIDDEN_DISPLAY_SUFFIX_RE = re.compile(
 )
 
 VALID_RULE_TRIGGERS = frozenset({"always_on", "model_decision", "glob", "manual"})
+ALWAYS_ON_RULE_FILENAMES = frozenset({"AGENTS.md", "GEMINI.md"})
+ALLOWED_AUTHOR_KEYS = frozenset({"name", "email", "url"})
 VALID_AGENT_MODELS = frozenset({"inherit", "flash_lite", "flash", "pro"})
 VALID_EXEC_POLICIES = frozenset({"off", "auto", "eager", "sandbox"})
+VALID_AGENT_BOOL_FIELDS = (
+    "mainAgent",
+    "subagent",
+    "inheritMcp",
+    "inheritCustomizations",
+    "excludeDefaultComponents",
+)
 
 MULTI_TOOL_WARNING_PATHS = (
     ("AGENTS.md", "file"),
@@ -67,6 +76,7 @@ SKILL_WARN_LINES = 320
 SKILL_MAX_BYTES = 24000
 SKILL_WARN_BYTES = 16000
 SKILL_MAX_DESC_CHARS = 1024
+RULE_MAX_BYTES = 24000
 TOTAL_DESC_WARN_CHARS = 12000
 TOTAL_DESC_ERROR_CHARS = 20000
 
@@ -561,9 +571,16 @@ def _check_https_url(
 def validate_plugin_json(
     plugin_dir: Path, findings: list[ValidationFinding]
 ) -> dict[str, Any] | None:
-    """Validate plugin.json against the Antigravity plugin specification."""
-    pjson_path = plugin_dir / "plugin.json"
-    if not pjson_path.is_file():
+    """Validate plugin.json (or .antigravity-plugin/plugin.json) against the Antigravity plugin specification."""
+    alt_pjson = plugin_dir / ".antigravity-plugin" / "plugin.json"
+    root_pjson = plugin_dir / "plugin.json"
+    if alt_pjson.is_file():
+        pjson_path = alt_pjson
+        loc = ".antigravity-plugin/plugin.json"
+    elif root_pjson.is_file():
+        pjson_path = root_pjson
+        loc = "plugin.json"
+    else:
         findings.append(
             ValidationFinding("error", "plugin.json", "Missing required plugin.json at plugin root.")
         )
@@ -573,13 +590,13 @@ def validate_plugin_json(
         data = json.loads(pjson_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         findings.append(
-            ValidationFinding("error", "plugin.json", f"Invalid JSON in plugin.json: {exc}")
+            ValidationFinding("error", loc, f"Invalid JSON in {loc}: {exc}")
         )
         return None
 
     if not isinstance(data, dict):
         findings.append(
-            ValidationFinding("error", "plugin.json", "plugin.json root must be a JSON object.")
+            ValidationFinding("error", loc, f"{loc} root must be a JSON object.")
         )
         return None
 
@@ -588,20 +605,20 @@ def validate_plugin_json(
         findings.append(
             ValidationFinding(
                 "error",
-                "plugin.json",
+                loc,
                 f"Unknown property '{key}' is forbidden (additionalProperties: false).",
             )
         )
 
     if "$schema" in data:
-        _check_https_url(data["$schema"], "plugin.json", "$schema", findings)
+        _check_https_url(data["$schema"], loc, "$schema", findings)
 
     name = data.get("name")
     if not isinstance(name, str) or not SLUG_RE.fullmatch(name):
         findings.append(
             ValidationFinding(
                 "error",
-                "plugin.json",
+                loc,
                 f"'name' is required and must match ^[a-z0-9]+(-[a-z0-9]+)*$, got {name!r}.",
             )
         )
@@ -611,7 +628,7 @@ def validate_plugin_json(
         findings.append(
             ValidationFinding(
                 "error",
-                "plugin.json",
+                loc,
                 "'displayName' is required and must be a non-empty string.",
             )
         )
@@ -620,7 +637,7 @@ def validate_plugin_json(
             findings.append(
                 ValidationFinding(
                     "error",
-                    "plugin.json",
+                    loc,
                     f"'displayName' must not start with Antigravity/Gemini/Claude/Cursor: {display_name!r}.",
                 )
             )
@@ -628,7 +645,7 @@ def validate_plugin_json(
             findings.append(
                 ValidationFinding(
                     "error",
-                    "plugin.json",
+                    loc,
                     f"'displayName' must not end with 'Plugin' or 'MCP': {display_name!r}.",
                 )
             )
@@ -638,7 +655,7 @@ def validate_plugin_json(
         findings.append(
             ValidationFinding(
                 "error",
-                "plugin.json",
+                loc,
                 "'description' is required and must be a non-empty string.",
             )
         )
@@ -646,8 +663,16 @@ def validate_plugin_json(
         findings.append(
             ValidationFinding(
                 "error",
-                "plugin.json",
+                loc,
                 f"'description' exceeds 240 chars ({len(description)} chars).",
+            )
+        )
+    elif len(description) > 160:
+        findings.append(
+            ValidationFinding(
+                "note",
+                loc,
+                f"'description' is {len(description)} chars (120-160 chars recommended for Marketplace cards).",
             )
         )
 
@@ -656,14 +681,14 @@ def validate_plugin_json(
         findings.append(
             ValidationFinding(
                 "error",
-                "plugin.json",
+                loc,
                 f"'version' is required and must be valid SemVer (X.Y.Z), got {version!r}.",
             )
         )
 
     if "disabled" in data and not isinstance(data["disabled"], bool):
         findings.append(
-            ValidationFinding("error", "plugin.json", "'disabled' must be a boolean.")
+            ValidationFinding("error", loc, "'disabled' must be a boolean.")
         )
 
     if "suggestedPrompts" in data:
@@ -671,7 +696,7 @@ def validate_plugin_json(
         if not isinstance(prompts, list):
             findings.append(
                 ValidationFinding(
-                    "error", "plugin.json", "'suggestedPrompts' must be an array of strings."
+                    "error", loc, "'suggestedPrompts' must be an array of strings."
                 )
             )
         else:
@@ -679,7 +704,7 @@ def validate_plugin_json(
                 findings.append(
                     ValidationFinding(
                         "error",
-                        "plugin.json",
+                        loc,
                         f"'suggestedPrompts' allows at most 3 items (found {len(prompts)}).",
                     )
                 )
@@ -688,7 +713,7 @@ def validate_plugin_json(
                     findings.append(
                         ValidationFinding(
                             "error",
-                            "plugin.json",
+                            loc,
                             f"'suggestedPrompts[{idx}]' must be a non-empty string.",
                         )
                     )
@@ -697,37 +722,37 @@ def validate_plugin_json(
         logo = data["logo"]
         if not isinstance(logo, str) or not logo.strip():
             findings.append(
-                ValidationFinding("error", "plugin.json", "'logo' must be a non-empty path string.")
+                ValidationFinding("error", loc, "'logo' must be a non-empty path string.")
             )
         else:
             logo_path = plugin_dir / logo
             if not logo_path.is_file():
                 findings.append(
                     ValidationFinding(
-                        "error", "plugin.json", f"Logo file does not exist on disk: {logo}"
+                        "error", loc, f"Logo file does not exist on disk: {logo}"
                     )
                 )
             elif logo_path.suffix.lower() == ".svg":
                 validate_svg_square(logo_path, findings)
     else:
         findings.append(
-            ValidationFinding("note", "plugin.json", "Optional 'logo' field not specified.")
+            ValidationFinding("note", loc, "Optional 'logo' field not specified.")
         )
 
     if "homepage" in data:
-        _check_https_url(data["homepage"], "plugin.json", "homepage", findings)
+        _check_https_url(data["homepage"], loc, "homepage", findings)
 
     if "repository" in data:
         repo = data["repository"]
         if isinstance(repo, str):
-            _check_https_url(repo, "plugin.json", "repository", findings)
+            _check_https_url(repo, loc, "repository", findings)
         elif isinstance(repo, dict):
-            _check_https_url(repo.get("url"), "plugin.json", "repository.url", findings)
+            _check_https_url(repo.get("url"), loc, "repository.url", findings)
         else:
             findings.append(
                 ValidationFinding(
                     "error",
-                    "plugin.json",
+                    loc,
                     "'repository' must be an https:// URL string or object with 'url'.",
                 )
             )
@@ -737,27 +762,43 @@ def validate_plugin_json(
         if isinstance(author, str):
             if not author.strip():
                 findings.append(
-                    ValidationFinding("error", "plugin.json", "'author' must not be empty.")
+                    ValidationFinding("error", loc, "'author' must not be empty.")
                 )
         elif isinstance(author, dict):
+            for bad_key in sorted(set(author.keys()) - ALLOWED_AUTHOR_KEYS):
+                findings.append(
+                    ValidationFinding(
+                        "error",
+                        loc,
+                        f"Unknown author property '{bad_key}' is forbidden (additionalProperties: false).",
+                    )
+                )
             aname = author.get("name")
             if not isinstance(aname, str) or not aname.strip():
                 findings.append(
                     ValidationFinding(
-                        "error", "plugin.json", "'author.name' must be a non-empty string."
+                        "error", loc, "'author.name' must be a non-empty string."
                     )
                 )
+            if "email" in author:
+                email = author["email"]
+                if not isinstance(email, str) or "@" not in email.strip():
+                    findings.append(
+                        ValidationFinding(
+                            "error", loc, "'author.email' must be a valid email string."
+                        )
+                    )
             if "url" in author:
-                _check_https_url(author["url"], "plugin.json", "author.url", findings)
+                _check_https_url(author["url"], loc, "author.url", findings)
         else:
             findings.append(
-                ValidationFinding("error", "plugin.json", "'author' must be a string or object.")
+                ValidationFinding("error", loc, "'author' must be a string or object.")
             )
 
     if "license" in data:
         if not isinstance(data["license"], str) or not data["license"].strip():
             findings.append(
-                ValidationFinding("error", "plugin.json", "'license' must be a non-empty string.")
+                ValidationFinding("error", loc, "'license' must be a non-empty string.")
             )
 
     if "keywords" in data:
@@ -767,7 +808,7 @@ def validate_plugin_json(
         ):
             findings.append(
                 ValidationFinding(
-                    "error", "plugin.json", "'keywords' must be an array of non-empty strings."
+                    "error", loc, "'keywords' must be an array of non-empty strings."
                 )
             )
 
@@ -783,14 +824,14 @@ def validate_plugin_json(
             skill_paths = []
             findings.append(
                 ValidationFinding(
-                    "error", "plugin.json", "'skills' must be a path string or array of strings."
+                    "error", loc, "'skills' must be a path string or array of strings."
                 )
             )
         for sp in skill_paths:
             if not (plugin_dir / sp).exists():
                 findings.append(
                     ValidationFinding(
-                        "error", "plugin.json", f"Configured skills path does not exist: {sp}"
+                        "error", loc, f"Configured skills path does not exist: {sp}"
                     )
                 )
 
@@ -1026,8 +1067,42 @@ def validate_skills(
     return len(skill_dirs), total_desc_chars
 
 
+def _validate_markdown_file_links(
+    md_path: Path, rel_loc: str, markdown_body: str, findings: list[ValidationFinding]
+) -> None:
+    """Validate relative Markdown links inside md_path against its parent directory."""
+    for target in extract_relative_markdown_links(markdown_body):
+        resolved = (md_path.parent / target).resolve()
+        if not resolved.exists():
+            findings.append(
+                ValidationFinding(
+                    "error",
+                    rel_loc,
+                    f"Broken relative link target '{target}' (resolved {resolved} does not exist).",
+                )
+            )
+
+
+def validate_readme_links(
+    plugin_dir: Path, findings: list[ValidationFinding]
+) -> None:
+    """Validate relative Markdown links in README.md and .antigravity-plugin/README.md."""
+    for candidate in (
+        plugin_dir / "README.md",
+        plugin_dir / ".antigravity-plugin" / "README.md",
+    ):
+        if not candidate.is_file():
+            continue
+        rel = candidate.relative_to(plugin_dir).as_posix()
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        _validate_markdown_file_links(candidate, rel, text, findings)
+
+
 def validate_rules(plugin_dir: Path, findings: list[ValidationFinding]) -> int:
-    """Validate rules/*.md frontmatter and body."""
+    """Validate rules/*.md frontmatter, 24KB size cap, body, and relative links."""
     rules_dir = plugin_dir / "rules"
     if not rules_dir.is_dir():
         return 0
@@ -1039,6 +1114,30 @@ def validate_rules(plugin_dir: Path, findings: list[ValidationFinding]) -> int:
         except OSError as exc:
             findings.append(ValidationFinding("error", rel, f"Cannot read rule: {exc}"))
             continue
+
+        rule_bytes = len(text.encode("utf-8"))
+        if rule_bytes > RULE_MAX_BYTES:
+            findings.append(
+                ValidationFinding(
+                    "error",
+                    rel,
+                    f"Rule file must be <= {RULE_MAX_BYTES} bytes (found {rule_bytes} bytes).",
+                )
+            )
+
+        cleaned = text.lstrip("\ufeff")
+        first_line = cleaned.splitlines()[0] if cleaned.splitlines() else ""
+        has_frontmatter = bool(re.match(r"^---\s*$", first_line))
+
+        # rules/AGENTS.md and rules/GEMINI.md are always-on plugin rules and do not require frontmatter
+        if rule_file.name in ALWAYS_ON_RULE_FILENAMES and not has_frontmatter:
+            if not cleaned.strip():
+                findings.append(
+                    ValidationFinding("warning", rel, "Rule Markdown body is empty.")
+                )
+            _validate_markdown_file_links(rule_file, rel, cleaned, findings)
+            continue
+
         fm, body, parse_errors = parse_yaml_frontmatter(text)
         for err in parse_errors:
             findings.append(ValidationFinding("error", rel, err))
@@ -1046,7 +1145,9 @@ def validate_rules(plugin_dir: Path, findings: list[ValidationFinding]) -> int:
             continue
 
         trigger = fm.get("trigger")
-        if not isinstance(trigger, str) or trigger not in VALID_RULE_TRIGGERS:
+        if rule_file.name in ALWAYS_ON_RULE_FILENAMES and trigger is None:
+            pass
+        elif not isinstance(trigger, str) or trigger not in VALID_RULE_TRIGGERS:
             findings.append(
                 ValidationFinding(
                     "error",
@@ -1079,11 +1180,12 @@ def validate_rules(plugin_dir: Path, findings: list[ValidationFinding]) -> int:
             findings.append(
                 ValidationFinding("warning", rel, "Rule Markdown body is empty.")
             )
+        _validate_markdown_file_links(rule_file, rel, body, findings)
     return len(rule_files)
 
 
 def validate_agents(plugin_dir: Path, findings: list[ValidationFinding]) -> int:
-    """Validate agents/*.md frontmatter, policies, and skill references."""
+    """Validate agents/*.md frontmatter, policies, skill references, and relative links."""
     agents_dir = plugin_dir / "agents"
     if not agents_dir.is_dir():
         return 0
@@ -1141,7 +1243,7 @@ def validate_agents(plugin_dir: Path, findings: list[ValidationFinding]) -> int:
                     )
                 )
 
-        for bool_field in ("mainAgent", "subagent", "inheritMcp"):
+        for bool_field in VALID_AGENT_BOOL_FIELDS:
             if bool_field in fm and not isinstance(fm[bool_field], bool):
                 findings.append(
                     ValidationFinding(
@@ -1188,6 +1290,7 @@ def validate_agents(plugin_dir: Path, findings: list[ValidationFinding]) -> int:
             findings.append(
                 ValidationFinding("warning", rel, "Agent Markdown body is empty.")
             )
+        _validate_markdown_file_links(agent_file, rel, body, findings)
     return len(agent_files)
 
 
@@ -1225,6 +1328,7 @@ def validate_plugin(plugin_dir: Path) -> tuple[list[ValidationFinding], dict[str
     findings: list[ValidationFinding] = []
     validate_plugin_json(plugin_dir, findings)
     validate_multi_tool_files(plugin_dir, findings)
+    validate_readme_links(plugin_dir, findings)
     skills_count, total_desc_chars = validate_skills(plugin_dir, findings)
     rules_count = validate_rules(plugin_dir, findings)
     agents_count = validate_agents(plugin_dir, findings)

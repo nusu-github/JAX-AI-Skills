@@ -14,20 +14,32 @@ import re
 import sys
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 
 
-USER_AGENT = "JAX-AI-Skills-DocFetcher/1.0 (+https://github.com/nusu-github/JAX-AI-Skills)"
+USER_AGENT = "JAX-AI-Skills-DocFetcher/1.4 (+https://github.com/nusu-github/JAX-AI-Skills)"
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_MAX_CHARS = 12000
 
 DEPRECATED_PYPI_WARNINGS = {
     "jax-ai-stack": (
         "WARNING: jax-ai-stack metapackage is frozen at 2025.10.28 (jax==0.8.0). "
-        "Install and pin individual packages for JAX 0.12.x+."
+        "Install and pin individual packages for JAX 0.12.2+."
     ),
     "jaxopt": "WARNING: jaxopt is EOL/unmaintained. Use optax or optimistix instead.",
-    "jetstream": "WARNING: jetstream was archived read-only on Feb 1, 2026. Use vllm-jax or sglang-jax.",
+    "jetstream": (
+        "WARNING: jetstream was archived read-only on Feb 1, 2026. "
+        "Use vllm-jax, sglang-jax, or llm-d 1.1."
+    ),
+    "pytype": (
+        "WARNING: pytype was archived in March 2026 (frozen at 2024.10.11, Python <=3.12). "
+        "Use pyrefly (default), pyright/basedpyright, or ty with jaxtyping."
+    ),
+    "torch-xla": (
+        "WARNING: PyTorch/XLA (torch_xla) is deprecated on Cloud TPU. "
+        "Use TorchTPU (torch_tpu), torchax, or native JAX."
+    ),
     "dm-haiku": "WARNING: dm-haiku is in maintenance mode. Prefer flax (NNX) or equinox.",
     "haiku": "WARNING: haiku is in maintenance mode. Prefer flax (NNX) or equinox.",
     "trax": "WARNING: trax is stalled/legacy. Prefer flax (NNX), equinox, or keras.",
@@ -73,7 +85,19 @@ DOCS_SOURCES: dict[str, DocSource] = {
         key="cloud-tpu-overview",
         url="https://docs.cloud.google.com/tpu/docs/intro-to-tpu.md.txt",
         category="tpu-docs",
-        description="Google Cloud TPU hardware overview in Markdown (v6e, Ironwood, TPU 8t/8i/8tx/8i Max).",
+        description="Google Cloud TPU hardware overview in Markdown (v6e, TPU7x Ironwood, TPU 8t/8i/8tx/8i Max).",
+    ),
+    "cloud-tpu-pytorch": DocSource(
+        key="cloud-tpu-pytorch",
+        url="https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu.md.txt",
+        category="tpu-docs",
+        description="Google Cloud TPU PyTorch and TorchTPU official documentation in Markdown.",
+    ),
+    "cloud-pathways-intro": DocSource(
+        key="cloud-pathways-intro",
+        url="https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/pathways-intro.md.txt",
+        category="tpu-docs",
+        description="Google Cloud Pathways GA single-controller distributed runtime documentation in Markdown.",
     ),
     "shardy-docs": DocSource(
         key="shardy-docs",
@@ -97,7 +121,7 @@ DOCS_SOURCES: dict[str, DocSource] = {
         key="xla-serving-readme",
         url="https://raw.githubusercontent.com/openxla/xla-serving/main/README.md",
         category="serving",
-        description="OpenXLA XLA Serving Engine (XSE / NSE) Python-free C++ serving README.",
+        description="OpenXLA XLA Serving Engine (XSE / xla-saved-model) Python-free C++ serving README.",
     ),
     "litert-readme": DocSource(
         key="litert-readme",
@@ -123,6 +147,12 @@ DOCS_SOURCES: dict[str, DocSource] = {
         category="repo-agents",
         description="jax-ml/jax-tpu-embedding SparseCore agent instructions.",
     ),
+    "tokamax-docs": DocSource(
+        key="tokamax-docs",
+        url="https://openxla.org/tokamax/",
+        category="kernels",
+        description="OpenXLA Tokamax official documentation site (supported ops, autotuning, benchmarking).",
+    ),
     "tokamax-readme": DocSource(
         key="tokamax-readme",
         url="https://raw.githubusercontent.com/openxla/tokamax/main/README.md",
@@ -139,7 +169,7 @@ DOCS_SOURCES: dict[str, DocSource] = {
         key="llm-d-readme",
         url="https://raw.githubusercontent.com/llm-d/llm-d/main/README.md",
         category="serving",
-        description="llm-d Kubernetes-native distributed LLM inference control plane README.",
+        description="llm-d 1.1 Kubernetes-native distributed LLM inference control plane README.",
     ),
     "vllm-jax-readme": DocSource(
         key="vllm-jax-readme",
@@ -152,6 +182,12 @@ DOCS_SOURCES: dict[str, DocSource] = {
         url="https://raw.githubusercontent.com/sgl-project/sglang-jax/main/README.md",
         category="serving",
         description="SGLang-JAX native LLM inference engine README.",
+    ),
+    "torchtpu-readme": DocSource(
+        key="torchtpu-readme",
+        url="https://raw.githubusercontent.com/google-pytorch/torch_tpu/main/README.md",
+        category="interop",
+        description="TorchTPU (google-pytorch/torch_tpu) native PyTorch backend for Cloud TPU README.",
     ),
     "bonsai-readme": DocSource(
         key="bonsai-readme",
@@ -169,7 +205,7 @@ CHANGELOG_SOURCES: dict[str, ChangelogSource] = {
         fallback_urls=(
             "https://raw.githubusercontent.com/jax-ml/jax/main/docs/changelog.md",
         ),
-        description="JAX core & jaxlib release notes (0.12.x era).",
+        description="JAX core & jaxlib release notes (0.12.2+ era).",
     ),
     "flax": ChangelogSource(
         key="flax",
@@ -183,8 +219,9 @@ CHANGELOG_SOURCES: dict[str, ChangelogSource] = {
     "optax": ChangelogSource(
         key="optax",
         repo="google-deepmind/optax",
-        url="https://raw.githubusercontent.com/google-deepmind/optax/main/CHANGELOG.md",
+        url="https://raw.githubusercontent.com/google-deepmind/optax/main/optax/CHANGELOG.md",
         fallback_urls=(
+            "https://raw.githubusercontent.com/google-deepmind/optax/main/CHANGELOG.md",
             "https://raw.githubusercontent.com/google-deepmind/optax/main/docs/changelog.md",
         ),
         description="Optax optimizers, Muon/Shampoo, and schedules changelog.",
@@ -196,7 +233,7 @@ CHANGELOG_SOURCES: dict[str, ChangelogSource] = {
         fallback_urls=(
             "https://raw.githubusercontent.com/google/orbax/main/CHANGELOG.md",
         ),
-        description="Orbax Checkpoint (v1 API, OCDBT, Safetensors) changelog.",
+        description="Orbax Checkpoint (0.12.x v1 API, OCDBT, Safetensors) changelog.",
     ),
     "grain": ChangelogSource(
         key="grain",
@@ -210,7 +247,7 @@ CHANGELOG_SOURCES: dict[str, ChangelogSource] = {
     "qwix": ChangelogSource(
         key="qwix",
         repo="google/qwix",
-        url="https://raw.githubusercontent.com/google/qwix/main/CHANGELOG.md",
+        url="https://github.com/google/qwix/releases.atom",
         fallback_urls=(
             "https://raw.githubusercontent.com/google/qwix/main/README.md",
         ),
@@ -219,20 +256,20 @@ CHANGELOG_SOURCES: dict[str, ChangelogSource] = {
     "tunix": ChangelogSource(
         key="tunix",
         repo="google/tunix",
-        url="https://raw.githubusercontent.com/google/tunix/main/CHANGELOG.md",
+        url="https://github.com/google/tunix/releases.atom",
         fallback_urls=(
             "https://raw.githubusercontent.com/google/tunix/main/README.md",
         ),
-        description="Tunix post-training & Agentic RL changelog.",
+        description="Tunix post-training & Agentic RL release notes.",
     ),
     "equinox": ChangelogSource(
         key="equinox",
         repo="patrick-kidger/equinox",
-        url="https://raw.githubusercontent.com/patrick-kidger/equinox/main/CHANGELOG.md",
+        url="https://github.com/patrick-kidger/equinox/releases.atom",
         fallback_urls=(
-            "https://raw.githubusercontent.com/patrick-kidger/equinox/main/docs/misc/changelog.md",
+            "https://raw.githubusercontent.com/patrick-kidger/equinox/main/README.md",
         ),
-        description="Equinox callable PyTree library changelog.",
+        description="Equinox callable PyTree library release notes.",
     ),
 }
 
@@ -300,6 +337,58 @@ def _maybe_clean_html(content_type: str, text: str) -> str:
         parser.close()
         return parser.get_text()
     return text
+
+
+def _maybe_format_atom_feed(content_type: str, text: str) -> str:
+    """Format an Atom XML release feed (e.g., GitHub releases.atom) as readable Markdown."""
+    lower_ct = content_type.lower()
+    head = text.lstrip()[:512].lower()
+    is_atom = "atom+xml" in lower_ct or (
+        "<feed" in head and ("xml" in lower_ct or head.startswith(("<?xml", "<feed")))
+    )
+    if not is_atom:
+        return _maybe_clean_html(content_type, text)
+
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return _maybe_clean_html(content_type, text)
+
+    if root.tag.rsplit("}", 1)[-1].lower() != "feed":
+        return _maybe_clean_html(content_type, text)
+
+    sections: list[str] = []
+    for elem in root:
+        if elem.tag.rsplit("}", 1)[-1].lower() != "entry":
+            continue
+        title = ""
+        updated = ""
+        link_href = ""
+        raw_body = ""
+        for child in elem:
+            ctag = child.tag.rsplit("}", 1)[-1].lower()
+            if ctag == "title" and child.text:
+                title = child.text.strip()
+            elif ctag == "updated" and child.text:
+                updated = child.text.strip()[:10]
+            elif ctag == "link" and not link_href:
+                href = child.attrib.get("href", "").strip()
+                if href.startswith("https://"):
+                    link_href = href
+            elif ctag in {"content", "summary"} and child.text and not raw_body:
+                raw_body = child.text
+        parser = _HTMLTextExtractor()
+        parser.feed(raw_body)
+        parser.close()
+        body_text = parser.get_text()
+        heading = f"## {title} ({updated})" if updated else f"## {title}"
+        if link_href:
+            heading = f"{heading}\nRelease: {link_href}"
+        sections.append(f"{heading}\n\n{body_text}" if body_text else heading)
+
+    if sections:
+        return "\n\n".join(sections)
+    return _maybe_clean_html(content_type, text)
 
 
 def handle_list(as_json: bool) -> int:
@@ -385,13 +474,17 @@ def handle_changelog(
     last_err: Exception | None = None
     for candidate in urls:
         try:
-            _, body = _http_get(
+            content_type, body = _http_get(
                 candidate,
                 timeout=timeout,
-                accept="text/markdown, text/plain;q=0.9, */*;q=0.1",
+                accept=(
+                    "text/markdown, text/plain;q=0.9, application/atom+xml;q=0.8, "
+                    "application/xml;q=0.7, */*;q=0.1"
+                ),
             )
+            cleaned = _maybe_format_atom_feed(content_type, body)
             print(f"# Changelog: {chg.key} ({candidate})\n")
-            print(_truncate_text(body, max_chars))
+            print(_truncate_text(cleaned, max_chars))
             return 0
         except (
             urllib.error.HTTPError,
