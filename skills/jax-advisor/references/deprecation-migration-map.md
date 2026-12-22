@@ -36,7 +36,12 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 | **Direct `with mesh:` context manager** | `API-017` | **Deprecated** (JAX 0.10.1+; slated for removal) | **`with jax.set_mesh(mesh):`** (scoped, thread-safe) or module-level `jax.set_mesh(mesh)`. |
 | **`jax.random.PRNGKey`** | `API-009` | **Legacy untyped key** | **`jax.random.key`** (typed key arrays). |
 | **Legacy XLA custom call (`register_custom_call_target`)** | `API-010` | **Replaced** | **`jax.ffi`** (`jax.ffi.ffi_call` / `register_ffi_target`) or **NVIDIA CuTe DSL** (`cutlass.jax.cutlass_call`). |
+| **Orbax v1 `save_pytree*` / `load_pytree*` / `pytree_metadata`** | `API-018` | **Deprecated** (`orbax-checkpoint 0.12.13+`) | **`ocp.save` / `ocp.save_async`**, **`ocp.load` / `ocp.load_async`**, `ocp.metadata`, or `save_checkpointables` / `load_checkpointables`. |
+| **Legacy Orbax v0 (`CheckpointManager`, `PyTreeCheckpointer`, `StandardCheckpointer`)** | `API-019` | **Superseded by v1** (`0.12.13+`) | **`orbax.checkpoint.v1`** (`from orbax.checkpoint import v1 as ocp`: `ocp.training.Checkpointer`, `ocp.save`, `ocp.load`). |
 | **`from __future__ import annotations` with runtime `jaxtyping`** | `IDIOM-004` | **Breaks runtime/trace-time shape checks** | Remove `__future__.annotations` in `jaxtyping`-checked modules (Python 3.12-3.14; PEP 649 in 3.14) and keep `FA` off in Ruff. |
+| **Nested `@jit` closure inside non-JIT function (`evaluate(...)`)** | `IDIOM-005` | **Per-call JIT cache miss & recompilation** | Hoist `@jax.jit` / `@nnx.jit` / `@eqx.filter_jit` functions to module top-level (or return/cache the compiled closure). |
+| **Unconditional per-step `float()` / `.item()` on `@jit` output in loop** | `IDIOM-006` | **Per-step D2H stall (`J-ASYNC-HOTPATH`)** | Keep metrics as device `jax.Array` scalars and host-convert only every `log_interval_steps` (or via `jax.debug.callback`). |
+| **`jaxtyping` declared without `beartype` / `--jaxtyping-packages`** | `IDIOM-007` | **Annotations unchecked at trace/test time** | Add `beartype>=0.23` to dev dependencies and configure `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `@jax.jit` outermost above `@jaxtyped`). |
 
 ## 2. Concrete Code Migration Patterns
 

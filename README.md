@@ -102,7 +102,7 @@ flowchart LR
 
 | Script | Purpose |
 | :--- | :--- |
-| [`skills/jax-advisor/scripts/audit_jax_project.py`](skills/jax-advisor/scripts/audit_jax_project.py) | AST + dependency/config scanner detecting `DEPS-001..004`, `API-001..017`, `IDIOM-001..004`, and modern late-2026 JAX signals with human-readable or JSON output. |
+| [`skills/jax-advisor/scripts/audit_jax_project.py`](skills/jax-advisor/scripts/audit_jax_project.py) | AST + dependency/config scanner detecting `DEPS-001..004`, `API-001..019`, `IDIOM-001..007`, and modern late-2026 JAX signals with human-readable or JSON output. |
 | [`skills/jax-advisor/scripts/fetch_jax_docs.py`](skills/jax-advisor/scripts/fetch_jax_docs.py) | Fetches 25 curated AI-ready JAX doc endpoints (`/llms.txt`, `.md.txt`, `pallas-docs`, `scaling-book`, `jax-whats-new`, `jax-llm-examples-readme`, Tokamax/StableHLO/XSE/LiteRT, `torchtpu-readme`, `tpu-sync-readme`, `ml-drift-readme`, `llm-d-readme`, upstream `AGENTS.md`/`CHANGELOG.md`/`releases.atom`, PyPI metadata) with offline `--list` and `--dry-run` modes. |
 | [`scripts/validate_plugin.py`](scripts/validate_plugin.py) | Zero-dependency validator checking `.antigravity-plugin/plugin.json` / `plugin.json` schema rules, SVG logo geometry, `SKILL.md` frontmatter/size/link budgets, rule glob/size/frontmatter rules (`AGENTS.md`/`GEMINI.md`), agent definitions, and relative Markdown links. |
 

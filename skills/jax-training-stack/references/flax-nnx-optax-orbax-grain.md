@@ -139,11 +139,11 @@ Optax (`0.2.9`) absorbed L-BFGS, projections, and optimization primitives from r
 
 ## 5. Orbax v1 (`orbax-checkpoint 0.12.13+`, `arXiv:2605.23066`)
 
-Use the concise **`orbax.checkpoint.v1`** API backed by **TensorStore + OCDBT / Zarr v3** (up to **3.5x faster save** and **2x faster load** than PyTorch DCP):
+Use the concise **`orbax.checkpoint.v1`** API (`from orbax.checkpoint import v1 as ocp`, re-exporting `orbax.checkpoint.experimental.v1`) backed by **TensorStore + OCDBT / Zarr v3** (up to **3.5x faster save** and **2x faster load** than PyTorch DCP):
 
-- **Singular checkpoints**: `ocp.save_pytree(path, state)` / `ocp.load_pytree(path, abstract_state)` (plus `save_pytree_async` / `load_pytree_async`, and `save_checkpointables` / `load_checkpointables`).
+- **Singular checkpoints (`ocp.save` / `ocp.load`)**: Use **`ocp.save(path, state)`** and **`ocp.load(path, abstract_state)`** (plus `save_async` / `load_async`, `save_checkpointables` / `load_checkpointables`, and `ocp.metadata`). Note that `save_pytree*`, `load_pytree*`, and `pytree_metadata` are **deprecated** in `orbax-checkpoint 0.12.13+`.
 - **Sequence-of-steps & Pathways snapshots (`0.12.13+`)**: `ocp.training.Checkpointer(directory)` defaults to `save_decision_policy=ContinuousCheckpointingPolicy()` for zero-idle async background saves, retention/GC, multi-tier / emergency checkpointing, `CompressionPreset` profiles, slice-0-down Pathways colocated save resilience, and `ocp.training.pathways.Snapshotter` for fast host-memory snapshots.
-- **Topology-agnostic resharding & casting**: Pass an `abstract_state` PyTree of `jax.ShapeDtypeStruct(..., sharding=NamedSharding(...))` to `load(...)` so Orbax validates shapes/dtypes and loads directly into a new mesh topology without inter-device movement.
+- **Topology-agnostic resharding & casting**: Pass an `abstract_state` PyTree of `jax.ShapeDtypeStruct(..., sharding=NamedSharding(...))` (e.g., via `nnx.eval_shape`) to `ocp.load(...)` / `load_checkpointables(...)` so Orbax validates shapes/dtypes and streams directly into the target mesh without doubling peak HBM.
 - **OCDBT sizing heuristic**: OCDBT coalesces array shards into ~2 GiB chunks for large multi-host models (Llama 70B/405B+); for tiny single-host models, non-OCDBT avoids B+ tree merge overhead.
 - **Direct Safetensors loading (`SafetensorsLayout`)**: Supports `F8_E8M0` block-scaled FP8/MXFP8 metadata and header-cached parallel multi-file streaming via `CheckpointLayout.SAFETENSORS`:
 
@@ -151,7 +151,7 @@ Use the concise **`orbax.checkpoint.v1`** API backed by **TensorStore + OCDBT / 
 from orbax.checkpoint import v1 as ocp
 
 with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
-  weights = ocp.load_pytree("/models/gemma/model.safetensors", abstract_state)
+  weights = ocp.load("/models/gemma/model.safetensors", abstract_state)
 ```
 
 ---

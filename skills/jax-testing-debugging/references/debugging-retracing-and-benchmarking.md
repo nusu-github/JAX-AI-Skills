@@ -87,7 +87,7 @@ with jax.log_compiles(True), jax.explain_cache_misses(True):
    - **Repeated every step (`JAX_EXPLAIN_CACHE_MISSES=1` tells you why)**:
      - Passing changing **Python `int`/`float` scalars** (e.g., `step` or `lr` as Python float instead of `jnp.asarray(step, dtype=jnp.int32)`).
      - Passing **variable sequence lengths / final partial batch shapes** (fix: pad/bucket shapes to powers of two or `drop_remainder=True` in Grain).
-     - Mutating PyTree keys/metadata or recreating closures passed as `static_argnums`.
+     - Mutating PyTree keys/metadata, passing a `static_argnames` config whose float loss weights change across epochs (fix: keep boolean structure flags static and pass scalar weights as a dynamic `float32` PyTree), or defining a **nested `@jax.jit` / `@nnx.jit` closure inside an outer function** like `evaluate(...)` (`IDIOM-005` — hoist `@jit` functions to module top-level).
    - **Single trace takes tens of seconds + huge jaxpr**:
      - An **unrolled Python `for` loop** over layers or timesteps inside `@jax.jit` (`J-JAX-SHAPED`). Use `eqn_count_pprof` below to locate the exact line!
 2. **`Finished XLA compilation ... in X sec` dominates**:
@@ -123,8 +123,8 @@ Naive `time.perf_counter()` around a JAX call measures **async C++ dispatch queu
 
 1. **Pre-place inputs on the target device (`jax.device_put` + `block_until_ready`)** so host-to-device PCIe transfer is not mixed into kernel runtime.
 2. **Match dtypes & matmul precision explicitly**: JAX defaults to `float32` (and `bfloat16`/`TF32` MXU/TensorCore accumulation), whereas NumPy defaults to `float64`. Match `dtype=np.float32` and `jax.lax.Precision` for apples-to-apples comparisons.
-3. **Warm up `@jax.jit` once and block** before starting the timer so tracing and XLA compilation are excluded (or measure compile latency separately via `.lower(*args).compile()`).
-4. **Call `jax.block_until_ready(out)` inside the timed region** (on the final iteration for throughput, or per iteration for single-step latency).
+3. **Warm up `@jax.jit` once and block** before starting the timer or opening `with jax.profiler.trace(trace_dir):` (capture steady-state steps such as `2..6` and call `jax.block_until_ready` before closing the trace context so XLA compilation does not swamp XProf Roofline/Trace Viewer).
+4. **Call `jax.block_until_ready(out)` inside the timed region** (on the final iteration for throughput, or per iteration for single-step latency; in real training loops outside benchmarks, never sync per step—read scalars only every `log_interval_steps`, `IDIOM-006`).
 5. **Annotate steps with `jax.named_scope` / `jax.profiler.StepTraceAnnotation`** when capturing XProf or `nsys-jax` device-side kernel durations (device hardware timers avoid Python host jitter altogether for sub-millisecond kernels).
 
 ```python

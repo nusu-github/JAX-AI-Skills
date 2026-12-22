@@ -46,7 +46,7 @@ dependencies = [
 | :--- | :--- | :--- |
 | **Model & State** | **Flax NNX (`0.12.12+`)** or **Equinox** | `nnx.Module` + `nnx.List`/`nnx.Dict` + `nnx.Optimizer(model, tx, wrt=nnx.Param)` + `optimizer.update(model, grads)` |
 | **Optimization** | **Optax (`0.2.9`)** | `optax.chain` (grad clip, schedules, `MultiSteps` accum); `optax.contrib.muon` / Shampoo; `optax.lbfgs` (absorbed from EOL `JAXopt`; rejects subnormal `eps` at trace time) |
-| **Checkpointing** | **Orbax v1 (`orbax-checkpoint 0.12.13+`)** | `orbax.checkpoint.v1` (`arXiv:2605.23066`): `training.Checkpointer` (`ContinuousCheckpointingPolicy()` default), TensorStore + OCDBT / Zarr v3, `CompressionPreset`, `v1.training.pathways.Snapshotter`, `SafetensorsLayout` (`F8_E8M0` scales & fast parallel loads) |
+| **Checkpointing** | **Orbax v1 (`orbax-checkpoint 0.12.13+`)** | `orbax.checkpoint.v1` (`ocp.save` / `ocp.load`, replacing deprecated `save_pytree`/`load_pytree`): `training.Checkpointer` (`ContinuousCheckpointingPolicy()` default), TensorStore + OCDBT / Zarr v3, `CompressionPreset`, `v1.training.pathways.Snapshotter`, `SafetensorsLayout` (`F8_E8M0` scales) |
 | **Data Pipeline** | **Grain (`0.2.19+`)** | `MapDataset` (lazy random access, global shuffle) -> `.to_iter_dataset()` -> `.batch()`; ArrayRecord/Bagz/Parquet/GCS; Prometheus telemetry; atomic Orbax checkpointing |
 | **Multi-Pod Runtime & Storage** | **Cloud Pathways (GA)** | IFRT + `JAX_PLATFORMS=proxy` + `pathwaysutils` (`0.1.15+`), persistent GCS compile cache, colocated Grain/Orbax sidecars (shared mem), suspend-resume & N-1 elastic snapshots; **Cloud Storage Rapid**, **Managed Lustre GA**, **TPUDirect** (Preview on 8th-gen) |
 
@@ -86,7 +86,7 @@ ds_iter = iter(grain.MapDataset.range(1000).seed(0).shuffle().to_iter_dataset().
 ckptr = ocp.training.Checkpointer("/tmp/run_ckpts")
 ```
 
-- **Pure Step & Async Hot Loop (`J-SANS-IO-STEP`, `J-ASYNC-HOTPATH`)**: Keep `train_step` strictly pure and separate from Grain iteration, Orbax I/O, and logging so CPU unit tests run fast (`XLA_FLAGS="--xla_force_host_platform_device_count=8"`). Avoid per-step `.item()`/`float()`/`print()` syncs inside compiled loops; log scalars at fixed intervals.
+- **Pure Step & Async Hot Loop (`J-SANS-IO-STEP`, `J-ASYNC-HOTPATH`)**: Keep `train_step` strictly pure and separate from Grain iteration, Orbax I/O, and logging so CPU unit tests run fast (`jax.config.update("jax_num_cpu_devices", 8)` or `JAX_NUM_CPU_DEVICES=8`). Avoid per-step `.item()`/`float()`/`print()` syncs both inside `@jit` and unconditionally in the outer Python training loop; host-read scalars only every `log_interval_steps`.
 - **Single Migration Path (`J-SINGLE-PATH`)**: Retire `nnx.bridge` seams and duplicate wrappers once Linen modules finish migrating (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
 
 ### Cloud Pathways GA, 3-Layer Goodput & RL Fleet Scaling

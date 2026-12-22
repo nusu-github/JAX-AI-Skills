@@ -41,7 +41,7 @@ model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-32B", device_map="tpu")
 
 ## 2. Direct Safetensors Loading via Orbax v1 (`SafetensorsLayout`, `0.12.13+`)
 
-`orbax-checkpoint` (`0.12.13+`, Dec 2026) supports direct Safetensors loading via **`ocp.options.CheckpointLayout.SAFETENSORS`** (`SafetensorsLayout`), including **`F8_E8M0`** block-scaled FP8/MXFP8 scales, header-cached parallel multi-file streaming, and `load_pytree_async` -- streaming directly onto sharded TPU/GPU meshes without materializing full FP weights in host RAM.
+`orbax-checkpoint` (`0.12.13+`, Dec 2026) supports direct Safetensors loading via **`ocp.options.CheckpointLayout.SAFETENSORS`** (`SafetensorsLayout`), including **`F8_E8M0`** block-scaled FP8/MXFP8 scales, header-cached parallel multi-file streaming, and **`ocp.load` / `ocp.load_async`** (replacing deprecated `load_pytree*`) -- streaming directly onto sharded TPU/GPU meshes without materializing full FP weights in host RAM.
 
 ```python
 import jax
@@ -63,7 +63,7 @@ abstract_state = {
     # ... remaining parameter specs matching Safetensors tensor layout ...
 }
 with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
-  loaded = ocp.load_pytree("model.safetensors", abstract_state)
+  loaded = ocp.load("model.safetensors", abstract_state)
 ```
 
 For sharded multi-file checkpoints (`model.safetensors.index.json`), Orbax `0.12.13+` caches parsed headers for parallel loading; apply any required transposes on device and re-save as **Orbax OCDBT / Zarr v3** (`orbax.checkpoint.v1`) for 2x faster distributed restarts during training.

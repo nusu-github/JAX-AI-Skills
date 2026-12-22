@@ -87,7 +87,7 @@ from orbax.checkpoint import v1 as ocp
 
 # Supports F8_E8M0 block-scaled FP8 metadata and header-cached parallel streaming
 with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
-  state = ocp.load_pytree("model.safetensors", abstract_sharded_state)
+  state = ocp.load("model.safetensors", abstract_sharded_state)
 ```
 
 ### 4.2 PyTorch on TPU: `TorchTPU` OSS (`torch_tpu`) vs. `torchax` (Visko Staged Porting)

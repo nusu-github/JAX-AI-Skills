@@ -960,6 +960,161 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertEqual(data["summary"]["error"], 0)
             self.assertEqual(data["findings"][0]["rule_id"], "PARSE-001")
 
+    def test_orbax_experimental_v1_and_api_018_019(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_py = Path(tmp) / "clean_orbax.py"
+            clean_py.write_text(
+                "import orbax.checkpoint.experimental.v1 as ocp\n\n"
+                "def save_and_load(path: str, state, abstract_state):\n"
+                "    ocp.save(path, state)\n"
+                "    return ocp.load(path, abstract_state)\n",
+                encoding="utf-8",
+            )
+            res_clean = run_cli(AUDIT_SCRIPT, str(clean_py), "--json")
+            self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
+            clean_data = json.loads(res_clean.stdout)
+            self.assertEqual(clean_data["findings"], [])
+            self.assertIn("orbax", clean_data["modern_signals"])
+            self.assertIn("orbax.checkpoint.v1", clean_data["modern_signals"])
+
+            legacy_py = Path(tmp) / "legacy_orbax.py"
+            legacy_py.write_text(
+                "import orbax.checkpoint as ocp_v0\n"
+                "import orbax.checkpoint.experimental.v1 as ocp_exp\n"
+                "from orbax.checkpoint import v1 as ocp_v1\n\n"
+                "def run_ckpts(path: str, state, abstract_state):\n"
+                "    ocp_exp.save_pytree(path, state)\n"
+                "    _ = ocp_v1.load_pytree(path, abstract_state)\n"
+                "    mgr = ocp_v0.CheckpointManager(path)\n"
+                "    return mgr\n",
+                encoding="utf-8",
+            )
+            res_leg = run_cli(AUDIT_SCRIPT, str(legacy_py), "--json")
+            self.assertEqual(res_leg.returncode, 0, res_leg.stderr)
+            leg_data = json.loads(res_leg.stdout)
+            api_018 = [f for f in leg_data["findings"] if f["rule_id"] == "API-018"]
+            api_019 = [f for f in leg_data["findings"] if f["rule_id"] == "API-019"]
+            self.assertEqual([f["line"] for f in api_018], [6, 7], leg_data["findings"])
+            self.assertEqual([f["line"] for f in api_019], [8], leg_data["findings"])
+            self.assertTrue(all(f["severity"] == "warning" for f in api_018))
+            self.assertTrue(all(f["severity"] == "info" for f in api_019))
+            self.assertIn("ocp.save", api_018[0]["recommendation"])
+            self.assertIn("orbax.checkpoint.v1", api_019[0]["recommendation"])
+
+    def test_field_trial_idioms_001_005_006_007(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "birefnet-like"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "jaxtyping>=0.3.11",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (repo / "types.py").write_text(
+                "from jaxtyping import Array, Float\n\n"
+                "MaskNHWC = Float[Array, 'batch height width 1']\n",
+                encoding="utf-8",
+            )
+            (repo / "_steps.py").write_text(
+                "import numpy as np\n"
+                "import jax\n"
+                "from flax import nnx\n\n"
+                "@nnx.jit\n"
+                "def birefnet_train_step(model, batch):\n"
+                "    _ = np.asarray([1, 2, 3])\n"
+                "    bad_host = np.asarray(batch)\n"
+                "    return model(bad_host)\n\n"
+                "def evaluate_birefnet(model, eval_loader):\n"
+                "    @jax.jit\n"
+                "    def _eval_probs_step(m, images):\n"
+                "        return m(images)\n"
+                "    return [_eval_probs_step(model, b) for b in eval_loader]\n\n"
+                "def make_step_factory():\n"
+                "    @jax.jit\n"
+                "    def _returned_step(x):\n"
+                "        return x + 1\n"
+                "    return _returned_step\n\n"
+                "class CachedRunner:\n"
+                "    def __init__(self):\n"
+                "        @jax.jit\n"
+                "        def _cached_step(x):\n"
+                "            return x * 2\n"
+                "        self._step = _cached_step\n\n"
+                "def test_inline_jit_allowed_in_unit_tests():\n"
+                "    @jax.jit\n"
+                "    def _helper(x):\n"
+                "        return x\n"
+                "    return _helper(1)\n",
+                encoding="utf-8",
+            )
+            (repo / "_trainer.py").write_text(
+                "import jax\n"
+                "from ._steps import birefnet_train_step\n\n"
+                "def train_bad(model, batches):\n"
+                "    for step, batch in enumerate(batches, start=1):\n"
+                "        with jax.profiler.StepTraceAnnotation('train', step_num=step):\n"
+                "            metrics = birefnet_train_step(model, batch)\n"
+                "        loss_val = float(metrics.total_loss)\n"
+                "    return loss_val\n\n"
+                "def train_good(model, batches, log_interval_steps: int = 10):\n"
+                "    loss_val = 0.0\n"
+                "    for step, batch in enumerate(batches, start=1):\n"
+                "        metrics = birefnet_train_step(model, batch)\n"
+                "        if step % log_interval_steps == 0:\n"
+                "            loss_val = float(metrics.total_loss)\n"
+                "        maybe = float(metrics.total_loss) if step % 10 == 0 else None\n"
+                "        _ = maybe\n"
+                "    return loss_val\n\n"
+                "def benchmark_step(model, batch):\n"
+                "    for _ in range(5):\n"
+                "        m = birefnet_train_step(model, batch)\n"
+                "        _ = float(m.total_loss)\n",
+                encoding="utf-8",
+            )
+
+            # Single-file scan on types.py must NOT emit repo-level IDIOM-007
+            res_single = run_cli(AUDIT_SCRIPT, str(repo / "types.py"), "--json")
+            self.assertEqual(res_single.returncode, 0, res_single.stderr)
+            self.assertEqual(json.loads(res_single.stdout)["findings"], [])
+
+            # Full directory scan catches IDIOM-001, IDIOM-005, IDIOM-006, and IDIOM-007
+            res = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            got = {(f["rule_id"], f["file"], f["line"]): f for f in data["findings"]}
+            expected = {
+                ("IDIOM-007", "pyproject.toml", 6): "info",
+                ("IDIOM-001", "_steps.py", 8): "warning",
+                ("IDIOM-005", "_steps.py", 12): "warning",
+                ("IDIOM-006", "_trainer.py", 8): "info",
+            }
+            self.assertEqual(set(got.keys()), set(expected.keys()), data["findings"])
+            for key, sev in expected.items():
+                self.assertEqual(got[key]["severity"], sev)
+
+            # Configuring --jaxtyping-packages clears IDIOM-007
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "birefnet-like"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "jaxtyping>=0.3.11",\n'
+                "]\n\n"
+                "[tool.pytest.ini_options]\n"
+                'addopts = "--jaxtyping-packages=birefnet_jax,beartype.beartype"\n',
+                encoding="utf-8",
+            )
+            res_configured = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            configured_rules = {
+                f["rule_id"] for f in json.loads(res_configured.stdout)["findings"]
+            }
+            self.assertNotIn("IDIOM-007", configured_rules)
+
 
 def _make_mock_http_response(
     body: bytes, content_type: str = "application/json", charset: str = "utf-8"

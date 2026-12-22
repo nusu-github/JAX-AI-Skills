@@ -143,11 +143,22 @@ RULE_RECOMMENDATIONS = {
         "Using `with mesh:` directly as a context manager is deprecated since JAX 0.10.1. "
         "Use `with jax.set_mesh(mesh):` instead."
     ),
+    "API-018": (
+        "orbax.checkpoint.v1 save_pytree*, load_pytree*, and pytree_metadata are deprecated "
+        "in orbax-checkpoint 0.12.13+. Use ocp.save / ocp.save_async, ocp.load / "
+        "ocp.load_async, ocp.metadata, or save_checkpointables / load_checkpointables."
+    ),
+    "API-019": (
+        "Legacy Orbax v0 checkpointer API detected (CheckpointManager / PyTreeCheckpointer / "
+        "StandardCheckpointer). Prefer orbax.checkpoint.v1 (`from orbax.checkpoint import v1 "
+        "as ocp`: ocp.training.Checkpointer, ocp.save, ocp.load)."
+    ),
     "IDIOM-001": (
-        "Host sync or print() directly inside a @jit-decorated function stalls async "
-        "device dispatch or executes only at trace time (J-ASYNC-HOTPATH, J-JAX-SHAPED). "
-        "Use jax.debug.callback for device telemetry or move .item(), "
-        "block_until_ready(), and host logging outside @jit."
+        "Host sync, numpy.asarray/array conversion, or print() directly inside a "
+        "@jit-decorated function stalls async device dispatch, breaks tracing, or executes "
+        "only at trace time (J-ASYNC-HOTPATH, J-JAX-SHAPED). Use jax.numpy.asarray for "
+        "device arrays, jax.debug.callback for telemetry, or move .item() and "
+        "block_until_ready() outside @jit."
     ),
     "IDIOM-002": (
         "Imperative host RNG (random / numpy.random) called directly inside a "
@@ -164,6 +175,25 @@ RULE_RECOMMENDATIONS = {
         "from __future__ import annotations stringifies annotations and breaks "
         "runtime/trace-time jaxtyping checks on PyTrees and dataclasses (J-STRONG-TYPES). "
         "Remove __future__.annotations in jaxtyping-checked modules (Python 3.12-3.14)."
+    ),
+    "IDIOM-005": (
+        "Nested @jit-decorated function defined and called locally inside an outer function "
+        "without being returned or cached recreates a new closure on every outer call, "
+        "causing repeated JIT cache misses and XLA recompilation (J-JAX-SHAPED, "
+        "J-SINGLE-PATH). Hoist the @jit function to module top-level."
+    ),
+    "IDIOM-006": (
+        "Unconditional per-step host scalar/array conversion (float/int/.item()/np.asarray) "
+        "on a @jit return value inside a loop forces a D2H copy and stalls async device "
+        "dispatch every iteration (J-ASYNC-HOTPATH). Guard host reads behind a "
+        "log_interval_steps cadence check or accumulate metrics on device."
+    ),
+    "IDIOM-007": (
+        "jaxtyping is declared/imported without a runtime typechecker (beartype) or "
+        "activation hook (--jaxtyping-packages, install_import_hook, @jaxtyped, or "
+        "@static_jaxtyping), leaving shape/dtype annotations unchecked (J-STRONG-TYPES). "
+        "Add beartype>=0.23 to dev dependencies and configure pytest "
+        "--jaxtyping-packages=<pkg>,beartype.beartype."
     ),
 }
 
@@ -224,6 +254,18 @@ class Finding:
     recommendation: str
 
 
+@dataclass
+class _ProjectTypingTracker:
+    """Tracks repository-level jaxtyping presence vs runtime/static activation."""
+
+    jaxtyping_anchor: tuple[str, int, str] | None = None
+    has_activation: bool = False
+
+    def record_jaxtyping(self, rel_file: str, line_no: int, match: str) -> None:
+        if self.jaxtyping_anchor is None:
+            self.jaxtyping_anchor = (rel_file, line_no, match)
+
+
 def normalize_pkg_name(name: str) -> str:
     """Normalize a Python distribution name according to PEP 503."""
     return re.sub(r"[-_.]+", "-", name.strip()).lower()
@@ -279,11 +321,17 @@ def check_dependency_spec(
     line_no: int,
     findings: list[Finding],
     modern_signals: set[str],
+    typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Evaluate a single dependency string against DEPS-* rules."""
     pkg = extract_pkg_name(raw_spec)
     if not pkg:
         return
+    if typing_tracker is not None:
+        if pkg == "jaxtyping":
+            typing_tracker.record_jaxtyping(rel_file, line_no, raw_spec.strip())
+        elif pkg in {"beartype", "typeguard"}:
+            typing_tracker.has_activation = True
     if pkg == "jax-ai-stack":
         findings.append(
             Finding(
@@ -335,7 +383,11 @@ def check_dependency_spec(
 
 
 def audit_requirements_txt(
-    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+    path: Path,
+    rel_file: str,
+    findings: list[Finding],
+    modern_signals: set[str],
+    typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Audit a requirements*.txt file."""
     try:
@@ -346,7 +398,9 @@ def audit_requirements_txt(
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        check_dependency_spec(stripped, rel_file, line_no, findings, modern_signals)
+        check_dependency_spec(
+            stripped, rel_file, line_no, findings, modern_signals, typing_tracker
+        )
 
 
 def _extract_pyproject_deps_fallback(text: str) -> list[tuple[int, str]]:
@@ -384,7 +438,11 @@ def _extract_pyproject_deps_fallback(text: str) -> list[tuple[int, str]]:
 
 
 def audit_pyproject_toml(
-    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+    path: Path,
+    rel_file: str,
+    findings: list[Finding],
+    modern_signals: set[str],
+    typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Audit pyproject.toml using tomllib with safe fallback."""
     try:
@@ -406,7 +464,9 @@ def audit_pyproject_toml(
 
     if not isinstance(data, dict):
         for line_no, spec in _extract_pyproject_deps_fallback(text):
-            check_dependency_spec(spec, rel_file, line_no, findings, modern_signals)
+            check_dependency_spec(
+                spec, rel_file, line_no, findings, modern_signals, typing_tracker
+            )
         return
 
     specs: list[str] = []
@@ -469,11 +529,17 @@ def audit_pyproject_toml(
         if not pkg:
             continue
         line_no = find_line_for_package(lines, package_variants(pkg))
-        check_dependency_spec(spec, rel_file, line_no, findings, modern_signals)
+        check_dependency_spec(
+            spec, rel_file, line_no, findings, modern_signals, typing_tracker
+        )
 
 
 def audit_setup_cfg(
-    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+    path: Path,
+    rel_file: str,
+    findings: list[Finding],
+    modern_signals: set[str],
+    typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Audit setup.cfg dependency fields."""
     try:
@@ -501,11 +567,17 @@ def audit_setup_cfg(
         if not pkg:
             continue
         line_no = find_line_for_package(lines, package_variants(pkg))
-        check_dependency_spec(spec, rel_file, line_no, findings, modern_signals)
+        check_dependency_spec(
+            spec, rel_file, line_no, findings, modern_signals, typing_tracker
+        )
 
 
 def audit_setup_py(
-    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+    path: Path,
+    rel_file: str,
+    findings: list[Finding],
+    modern_signals: set[str],
+    typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Audit setup.py via AST for install_requires/extras_require/setup_requires."""
     try:
@@ -532,7 +604,12 @@ def audit_setup_py(
                 if kw.arg in target_kws:
                     for line_no, spec in _collect_strings(kw.value):
                         check_dependency_spec(
-                            spec, rel_file, line_no, findings, modern_signals
+                            spec,
+                            rel_file,
+                            line_no,
+                            findings,
+                            modern_signals,
+                            typing_tracker,
                         )
 
 
@@ -584,7 +661,12 @@ def _check_canonical_symbol(
         modern_signals.add("equinox")
     elif symbol == "optax" or symbol.startswith("optax."):
         modern_signals.add("optax")
-    elif symbol == "orbax.checkpoint.v1" or symbol.startswith("orbax.checkpoint.v1."):
+    elif symbol in {
+        "orbax.checkpoint.v1",
+        "orbax.checkpoint.experimental.v1",
+    } or symbol.startswith(
+        ("orbax.checkpoint.v1.", "orbax.checkpoint.experimental.v1.")
+    ):
         modern_signals.add("orbax")
         modern_signals.add("orbax.checkpoint.v1")
     elif symbol == "orbax" or symbol.startswith("orbax."):
@@ -888,6 +970,66 @@ def _check_canonical_symbol(
                 recommendation=RULE_RECOMMENDATIONS["API-010"],
             )
         )
+    elif symbol in {
+        "orbax.checkpoint.v1.save_pytree",
+        "orbax.checkpoint.v1.save_pytree_async",
+        "orbax.checkpoint.v1.load_pytree",
+        "orbax.checkpoint.v1.load_pytree_async",
+        "orbax.checkpoint.v1.pytree_metadata",
+        "orbax.checkpoint.experimental.v1.save_pytree",
+        "orbax.checkpoint.experimental.v1.save_pytree_async",
+        "orbax.checkpoint.experimental.v1.load_pytree",
+        "orbax.checkpoint.experimental.v1.load_pytree_async",
+        "orbax.checkpoint.experimental.v1.pytree_metadata",
+    } or symbol.startswith(
+        (
+            "orbax.checkpoint.v1.save_pytree.",
+            "orbax.checkpoint.v1.save_pytree_async.",
+            "orbax.checkpoint.v1.load_pytree.",
+            "orbax.checkpoint.v1.load_pytree_async.",
+            "orbax.checkpoint.v1.pytree_metadata.",
+            "orbax.checkpoint.experimental.v1.save_pytree.",
+            "orbax.checkpoint.experimental.v1.save_pytree_async.",
+            "orbax.checkpoint.experimental.v1.load_pytree.",
+            "orbax.checkpoint.experimental.v1.load_pytree_async.",
+            "orbax.checkpoint.experimental.v1.pytree_metadata.",
+        )
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-018",
+                severity="warning",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-018"],
+            )
+        )
+    elif symbol in {
+        "orbax.checkpoint.CheckpointManager",
+        "orbax.checkpoint.PyTreeCheckpointer",
+        "orbax.checkpoint.StandardCheckpointer",
+        "orbax.checkpoint.AsyncCheckpointer",
+        "orbax.checkpoint.v0",
+    } or symbol.startswith(
+        (
+            "orbax.checkpoint.CheckpointManager.",
+            "orbax.checkpoint.PyTreeCheckpointer.",
+            "orbax.checkpoint.StandardCheckpointer.",
+            "orbax.checkpoint.AsyncCheckpointer.",
+            "orbax.checkpoint.v0.",
+        )
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-019",
+                severity="info",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-019"],
+            )
+        )
 
 
 def _check_import_pkg_deprecations(
@@ -1107,7 +1249,7 @@ def _check_jit_idioms(
             if len(call_src) > 120:
                 call_src = call_src[:117] + "..."
 
-            # IDIOM-001: host sync or print() directly inside @jit
+            # IDIOM-001: host sync, numpy array materialization, or print() inside @jit
             is_print_call = (
                 isinstance(inner.func, ast.Name)
                 and inner.func.id == "print"
@@ -1125,7 +1267,14 @@ def _check_jit_idioms(
                 isinstance(inner.func, ast.Attribute)
                 and inner.func.attr == "block_until_ready"
             ) or resolved_call == "jax.block_until_ready"
-            if is_print_call or is_item_call or is_block_call:
+            is_np_array_call = (
+                resolved_call in {"numpy.asarray", "numpy.array"}
+                and bool(inner.args)
+                and not isinstance(
+                    inner.args[0], (ast.Constant, ast.List, ast.Tuple, ast.Set)
+                )
+            )
+            if is_print_call or is_item_call or is_block_call or is_np_array_call:
                 findings.append(
                     Finding(
                         rule_id="IDIOM-001",
@@ -1155,8 +1304,341 @@ def _check_jit_idioms(
                 )
 
 
+def _iter_immediate_nested_funcdefs(
+    outer_fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> Iterable[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Yield FunctionDef/AsyncFunctionDef nodes defined directly in outer_fn's scope."""
+    stack: list[ast.AST] = list(reversed(outer_fn.body))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield cur
+            continue
+        if isinstance(cur, ast.ClassDef):
+            continue
+        for child in reversed(list(ast.iter_child_nodes(cur))):
+            stack.append(child)
+
+
+def _expr_exports_function_ref(expr: ast.AST, fn_name: str) -> bool:
+    """Return True if expr references fn_name as a value rather than calling fn_name(...)."""
+    called_func_ids = {
+        id(sub.func) for sub in ast.walk(expr) if isinstance(sub, ast.Call)
+    }
+    return any(
+        isinstance(sub, ast.Name)
+        and sub.id == fn_name
+        and id(sub) not in called_func_ids
+        for sub in ast.walk(expr)
+    )
+
+
+def _check_nested_jit_closures(
+    tree: ast.AST,
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Check IDIOM-005: nested @jit functions called locally without escaping."""
+    for outer_fn in ast.walk(tree):
+        if not isinstance(outer_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if outer_fn.name.startswith("test_"):
+            continue
+        for inner_fn in _iter_immediate_nested_funcdefs(outer_fn):
+            jit_decs = [
+                dec for dec in inner_fn.decorator_list if _is_jit_decorator(dec, aliases)
+            ]
+            if not jit_decs:
+                continue
+            escaped = False
+            used_locally = False
+            for scope_node in _iter_jit_scope_nodes(outer_fn):
+                if (
+                    isinstance(scope_node, (ast.Return, ast.Yield, ast.YieldFrom))
+                    and scope_node.value is not None
+                ):
+                    if _expr_exports_function_ref(scope_node.value, inner_fn.name):
+                        escaped = True
+                elif isinstance(scope_node, ast.Assign):
+                    if any(
+                        isinstance(t, (ast.Attribute, ast.Subscript))
+                        for t in scope_node.targets
+                    ) and _expr_exports_function_ref(scope_node.value, inner_fn.name):
+                        escaped = True
+                elif (
+                    isinstance(scope_node, ast.AnnAssign)
+                    and isinstance(scope_node.target, (ast.Attribute, ast.Subscript))
+                    and scope_node.value is not None
+                ):
+                    if _expr_exports_function_ref(scope_node.value, inner_fn.name):
+                        escaped = True
+                if isinstance(scope_node, ast.Name) and scope_node.id == inner_fn.name:
+                    used_locally = True
+            if used_locally and not escaped:
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-005",
+                        severity="warning",
+                        file=rel_file,
+                        line=jit_decs[0].lineno,
+                        match=f"nested @jit def {inner_fn.name} inside def {outer_fn.name}",
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-005"],
+                    )
+                )
+
+
+def _extract_import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Extract top-level/module import alias map without emitting findings."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    aliases[top] = top
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == "__future__":
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                aliases[local] = f"{node.module}.{alias.name}"
+    return aliases
+
+
+def _collect_local_jit_names(tree: ast.AST, aliases: dict[str, str]) -> set[str]:
+    """Return function and variable names bound to @jit / jax.jit(...) in tree."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(_is_jit_decorator(dec, aliases) for dec in node.decorator_list):
+                names.add(node.name)
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if _is_jit_decorator(node.value.func, aliases) or _is_jit_target(
+                node.value.func, aliases
+            ):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        names.add(tgt.id)
+    return names
+
+
+def _collect_repo_jit_function_names(files: list[Path]) -> set[str]:
+    """Collect module-level @jit function names across all scanned Python files."""
+    jit_names: set[str] = set()
+    for fpath in files:
+        if fpath.suffix.lower() != ".py":
+            continue
+        try:
+            source = fpath.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(source, filename=str(fpath))
+        except (OSError, SyntaxError):
+            continue
+        aliases = _extract_import_aliases(tree)
+        if not isinstance(tree, ast.Module):
+            continue
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(_is_jit_decorator(dec, aliases) for dec in stmt.decorator_list):
+                    jit_names.add(stmt.name)
+    return jit_names
+
+
+def _iter_unconditional_loop_stmts(stmts: list[ast.stmt]) -> Iterable[ast.stmt]:
+    """Yield unconditional statements in a loop body, stopping at branches/nested loops."""
+    for stmt in stmts:
+        if isinstance(
+            stmt,
+            (
+                ast.If,
+                ast.For,
+                ast.AsyncFor,
+                ast.While,
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+            ),
+        ):
+            continue
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_unconditional_loop_stmts(stmt.body)
+        elif isinstance(stmt, ast.Try):
+            yield from _iter_unconditional_loop_stmts(stmt.body)
+        else:
+            yield stmt
+
+
+def _iter_unconditional_expr_calls(node: ast.AST) -> Iterable[ast.Call]:
+    """Yield Call nodes in an expression/statement without crossing ternary IfExp or lambdas."""
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(
+            cur, (ast.IfExp, ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            continue
+        if isinstance(cur, ast.Call):
+            yield cur
+        for child in reversed(list(ast.iter_child_nodes(cur))):
+            stack.append(child)
+
+
+def _extract_assigned_names(target: ast.AST) -> set[str]:
+    """Extract bound variable names from an assignment target, ignoring '_'."""
+    if isinstance(target, ast.Name):
+        return {target.id} if target.id != "_" else set()
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: set[str] = set()
+        for elt in target.elts:
+            out.update(_extract_assigned_names(elt))
+        return out
+    return set()
+
+
+def _check_loop_host_syncs(
+    tree: ast.AST,
+    aliases: dict[str, str],
+    known_jit_funcs: set[str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Check IDIOM-006: unconditional per-step host scalar/array sync on @jit outputs."""
+    fname = Path(rel_file).name.lower()
+    if fname.startswith("test_") or fname.endswith("_test.py") or fname == "conftest.py":
+        return
+
+    active_jits = set(known_jit_funcs) | _collect_local_jit_names(tree, aliases)
+    if not active_jits:
+        return
+
+    def _call_is_known_jit(call_node: ast.Call) -> bool:
+        if isinstance(call_node.func, ast.Name) and call_node.func.id in active_jits:
+            return True
+        if isinstance(call_node.func, ast.Attribute) and (
+            call_node.func.attr in known_jit_funcs
+        ):
+            return True
+        resolved = _resolve_attr_chain(call_node.func, aliases)
+        if resolved and resolved.rsplit(".", 1)[-1] in known_jit_funcs:
+            return True
+        return False
+
+    def _expr_uses_jit_output(expr: ast.AST, jit_vars: set[str]) -> bool:
+        cur = expr
+        while isinstance(cur, (ast.Attribute, ast.Subscript)):
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            return cur.id in jit_vars
+        if isinstance(cur, ast.Call):
+            return _call_is_known_jit(cur)
+        return False
+
+    def _is_host_conversion_call(call_node: ast.Call, jit_vars: set[str]) -> bool:
+        if (
+            isinstance(call_node.func, ast.Name)
+            and call_node.func.id in {"float", "int", "bool"}
+            and bool(call_node.args)
+            and _expr_uses_jit_output(call_node.args[0], jit_vars)
+        ):
+            return True
+        if (
+            isinstance(call_node.func, ast.Attribute)
+            and call_node.func.attr == "item"
+            and not call_node.args
+            and _expr_uses_jit_output(call_node.func.value, jit_vars)
+        ):
+            return True
+        resolved = _resolve_attr_chain(call_node.func, aliases)
+        if (
+            resolved in {"numpy.asarray", "numpy.array"}
+            and bool(call_node.args)
+            and _expr_uses_jit_output(call_node.args[0], jit_vars)
+        ):
+            return True
+        return False
+
+    scopes: list[list[ast.stmt]] = []
+    if isinstance(tree, ast.Module):
+        scopes.append(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            low_name = node.name.lower()
+            if low_name.startswith(("test_", "bench_", "benchmark_")):
+                continue
+            if any(_is_jit_decorator(dec, aliases) for dec in node.decorator_list):
+                continue
+            scopes.append(node.body)
+
+    visited_loops: set[int] = set()
+    for body_stmts in scopes:
+        stack: list[ast.AST] = list(reversed(body_stmts))
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(cur, (ast.For, ast.AsyncFor, ast.While)) and (
+                id(cur) not in visited_loops
+            ):
+                visited_loops.add(id(cur))
+                jit_vars: set[str] = set()
+                for stmt in _iter_unconditional_loop_stmts(cur.body):
+                    converted_in_stmt = False
+                    for call in _iter_unconditional_expr_calls(stmt):
+                        if _is_host_conversion_call(call, jit_vars):
+                            converted_in_stmt = True
+                            call_src = (
+                                ast.unparse(call)
+                                if hasattr(ast, "unparse")
+                                else "host conversion in loop"
+                            )
+                            if len(call_src) > 120:
+                                call_src = call_src[:117] + "..."
+                            findings.append(
+                                Finding(
+                                    rule_id="IDIOM-006",
+                                    severity="info",
+                                    file=rel_file,
+                                    line=call.lineno,
+                                    match=call_src,
+                                    recommendation=RULE_RECOMMENDATIONS["IDIOM-006"],
+                                )
+                            )
+                    assigned: set[str] = set()
+                    rhs: ast.AST | None = None
+                    if isinstance(stmt, ast.Assign):
+                        for tgt in stmt.targets:
+                            assigned.update(_extract_assigned_names(tgt))
+                        rhs = stmt.value
+                    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                        assigned.update(_extract_assigned_names(stmt.target))
+                        rhs = stmt.value
+                    if assigned and rhs is not None:
+                        produces_jit = not converted_in_stmt and (
+                            (isinstance(rhs, ast.Call) and _call_is_known_jit(rhs))
+                            or _expr_uses_jit_output(rhs, jit_vars)
+                        )
+                        if produces_jit:
+                            jit_vars.update(assigned)
+                        else:
+                            jit_vars.difference_update(assigned)
+            for child in reversed(list(ast.iter_child_nodes(cur))):
+                if not isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    stack.append(child)
+
+
 def audit_python_file(
-    path: Path, rel_file: str, findings: list[Finding], modern_signals: set[str]
+    path: Path,
+    rel_file: str,
+    findings: list[Finding],
+    modern_signals: set[str],
+    known_jit_funcs: set[str] | None = None,
+    typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Audit a single Python source file using ast."""
     try:
@@ -1183,6 +1665,7 @@ def audit_python_file(
     aliases: dict[str, str] = {}
     future_annotations_line: int | None = None
     uses_runtime_jaxtyping = False
+    has_static_or_runtime_typechecker = False
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1195,6 +1678,11 @@ def audit_python_file(
                     aliases[alias.asname] = alias.name
                 else:
                     aliases[top] = top
+                if typing_tracker is not None:
+                    if top == "jaxtyping":
+                        typing_tracker.record_jaxtyping(rel_file, node.lineno, raw_stmt)
+                    elif top in {"beartype", "typeguard", "pyrefly_extensions"}:
+                        has_static_or_runtime_typechecker = True
                 _check_import_pkg_deprecations(
                     top, raw_stmt, rel_file, node.lineno, findings
                 )
@@ -1212,6 +1700,13 @@ def audit_python_file(
                         future_annotations_line = node.lineno
                 continue
             top = mod.split(".", 1)[0]
+            if typing_tracker is not None:
+                if top == "jaxtyping":
+                    typing_tracker.record_jaxtyping(
+                        rel_file, node.lineno, f"from {mod} import ..."
+                    )
+                elif top in {"beartype", "typeguard", "pyrefly_extensions"}:
+                    has_static_or_runtime_typechecker = True
             _check_import_pkg_deprecations(
                 top, f"from {mod} import ...", rel_file, node.lineno, findings
             )
@@ -1241,6 +1736,8 @@ def audit_python_file(
                 aliases[local] = full
                 if full in {"jaxtyping.jaxtyped", "jaxtyping.install_import_hook"}:
                     uses_runtime_jaxtyping = True
+                if alias.name == "static_jaxtyping":
+                    has_static_or_runtime_typechecker = True
                 raw_stmt = f"from {mod} import {alias.name}"
                 _check_canonical_symbol(
                     full, raw_stmt, rel_file, node.lineno, findings, modern_signals
@@ -1260,6 +1757,8 @@ def audit_python_file(
             resolved = _resolve_attr_chain(node, aliases)
             if resolved in {"jaxtyping.jaxtyped", "jaxtyping.install_import_hook"}:
                 uses_runtime_jaxtyping = True
+            if node.attr == "static_jaxtyping":
+                has_static_or_runtime_typechecker = True
             if id(node) not in resolved_attr_children:
                 if resolved:
                     _check_canonical_symbol(
@@ -1309,6 +1808,8 @@ def audit_python_file(
         elif isinstance(node, ast.Name):
             if node.id in {"jaxtyped", "install_import_hook"}:
                 uses_runtime_jaxtyping = True
+            if node.id == "static_jaxtyping":
+                has_static_or_runtime_typechecker = True
             if node.id == "register_custom_call_target":
                 findings.append(
                     Finding(
@@ -1408,6 +1909,11 @@ def audit_python_file(
                     )
                 )
 
+    if typing_tracker is not None and (
+        uses_runtime_jaxtyping or has_static_or_runtime_typechecker
+    ):
+        typing_tracker.has_activation = True
+
     if future_annotations_line is not None and uses_runtime_jaxtyping:
         findings.append(
             Finding(
@@ -1476,10 +1982,17 @@ def audit_python_file(
                     )
 
     _check_jit_idioms(tree, aliases, rel_file, findings)
+    _check_nested_jit_closures(tree, aliases, rel_file, findings)
+    _check_loop_host_syncs(
+        tree, aliases, known_jit_funcs or set(), rel_file, findings
+    )
 
 
 def audit_config_flags(
-    path: Path, rel_file: str, findings: list[Finding]
+    path: Path,
+    rel_file: str,
+    findings: list[Finding],
+    typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Scan non-Python config/shell files for retired or removed JAX flags."""
     try:
@@ -1499,6 +2012,8 @@ def audit_config_flags(
         stripped = raw.strip()
         if not stripped or stripped.startswith(("#", "//")):
             continue
+        if typing_tracker is not None and "jaxtyping-packages" in stripped:
+            typing_tracker.has_activation = True
         if flag_pat.search(stripped):
             findings.append(
                 Finding(
@@ -1567,6 +2082,8 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
     findings: list[Finding] = []
     modern_signals: set[str] = set()
     base_dir = target.parent if target.is_file() else target
+    repo_jit_funcs = _collect_repo_jit_function_names(files)
+    typing_tracker = _ProjectTypingTracker() if target.is_dir() else None
 
     for fpath in files:
         try:
@@ -1577,19 +2094,51 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
         suffix = fpath.suffix.lower()
 
         if name == "pyproject.toml":
-            audit_pyproject_toml(fpath, rel_file, findings, modern_signals)
+            audit_pyproject_toml(
+                fpath, rel_file, findings, modern_signals, typing_tracker
+            )
         elif _is_requirements_file(fpath):
-            audit_requirements_txt(fpath, rel_file, findings, modern_signals)
+            audit_requirements_txt(
+                fpath, rel_file, findings, modern_signals, typing_tracker
+            )
         elif name == "setup.cfg":
-            audit_setup_cfg(fpath, rel_file, findings, modern_signals)
+            audit_setup_cfg(
+                fpath, rel_file, findings, modern_signals, typing_tracker
+            )
         elif name == "setup.py":
-            audit_setup_py(fpath, rel_file, findings, modern_signals)
+            audit_setup_py(
+                fpath, rel_file, findings, modern_signals, typing_tracker
+            )
 
         if suffix == ".py":
-            audit_python_file(fpath, rel_file, findings, modern_signals)
+            audit_python_file(
+                fpath,
+                rel_file,
+                findings,
+                modern_signals,
+                known_jit_funcs=repo_jit_funcs,
+                typing_tracker=typing_tracker,
+            )
 
         if suffix in CONFIG_EXTENSIONS:
-            audit_config_flags(fpath, rel_file, findings)
+            audit_config_flags(fpath, rel_file, findings, typing_tracker)
+
+    if (
+        typing_tracker is not None
+        and typing_tracker.jaxtyping_anchor is not None
+        and not typing_tracker.has_activation
+    ):
+        rel_f, line_n, match_s = typing_tracker.jaxtyping_anchor
+        findings.append(
+            Finding(
+                rule_id="IDIOM-007",
+                severity="info",
+                file=rel_f,
+                line=line_n,
+                match=match_s,
+                recommendation=RULE_RECOMMENDATIONS["IDIOM-007"],
+            )
+        )
 
     # Deduplicate findings by (rule_id, file, line) while preserving deterministic order
     seen: set[tuple[str, str, int]] = set()
