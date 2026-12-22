@@ -294,3 +294,25 @@ def test_orbax_v1_and_grain_resharded_resume_parity(tmp_path: Path):
   chex.assert_trees_all_close(w_a, w_restored, rtol=1e-6, atol=1e-6)
   chex.assert_trees_all_close(losses_uninterrupted, losses_resumed, rtol=1e-6, atol=1e-6)
 ```
+
+---
+
+## 7. Five AI & CI Test-Authoring Mirages to Avoid (Field-Trial Checklist)
+
+Code reviews across real-world JAX + native PJRT repositories repeatedly uncover five "green-CI mirage" test patterns that pass unconditionally even when production code is broken:
+
+1. **Dead-Input / Zero-Arg CLI `"Usage:"` Subprocess Mirages (`must` blocker)**:
+   - **Trap**: Creating an adversarial or golden artifact in `pytest` (e.g., `bad_sf = tmp_path / "bad.safetensors"` with a forged 1 GiB header) and then running `subprocess.run([str(RUNNER_BIN)])` with **zero arguments**, asserting `"Usage:" in res.stderr` (`returncode == 1`) because full inference requires a GPU PJRT plugin. The target parser never executes a single line.
+   - **Fix**: Every constructed fixture or corrupted file **must** be passed to the target function or native binary (via a plugin-free `--check-artifacts` / CPU-PJRT validation subcommand or native unit test target), asserting the specific parser error message and non-usage failure exit code.
+2. **Silent 1-CPU Sharding Degeneration & Shape-Only Assertions (`IDIOM-009`)**:
+   - **Trap**: Documenting `XLA_FLAGS="--xla_force_host_platform_device_count=4"` only in `README.md` without `tests/conftest.py`, and asserting only `out.shape == expected` or `jnp.all(jnp.isfinite(out))`. Bare `pytest` silently runs on 1 CPU device, turning `NamedSharding`, `psum`, and `all_gather` into identity no-ops.
+   - **Fix**: Set `jax.config.update("jax_num_cpu_devices", 8)` at the top of `tests/conftest.py`, assert `jax.device_count() > 1` inside distributed tests, and assert `chex.assert_trees_all_close(y_1dev, y_sharded)`.
+3. **Half-Wired `jaxtyping` & `# noqa: F821` Suppressions (`IDIOM-004`, `IDIOM-007`, `IDIOM-008`)**:
+   - **Trap**: Installing `beartype` and decorating one entrypoint with `@jaxtyped` while omitting `--jaxtyping-packages`, leaving sibling modules (`types.py`, `losses.py`) unchecked, keeping `from __future__ import annotations` in evaluation submodules, and sprinkling `# noqa: F821` on 1D shapes (`Float[Array, "max_dets"]  # noqa: F821`).
+   - **Fix**: Configure `addopts = "--jaxtyping-packages=my_pkg,beartype.beartype"` in `[tool.pytest.ini_options]`, delete `from __future__ import annotations` across `jaxtyping`-checked packages, and write leading-space 1D axis strings (`Float[Array, " max_dets"]`) with zero `# noqa: F821` comments.
+4. **Non-Atomic Checkpoint Sidecars & Missing `x64` `check_grads`**:
+   - **Trap**: Writing Grain state to a separate `grain_state_step_{step}.json` file outside `Orbax v1` (or testing same-mesh save/load smoke checks only), and skipping `check_grads` on `@jax.custom_vjp` / spatial ops (`roi_align`, custom losses).
+   - **Fix**: Save model state and `grain.DatasetIterator` atomically via `ckptr.save_checkpointables_async(step, {"state": state, "data": data_iter})` (keeping `MapDataset.to_iter_dataset().batch(...)` transform ordering identical across worker/thread modes), verify 2+2-step resharded (`mesh_a -> mesh_b`) resume parity using `jax.ShapeDtypeStruct` abstract targets, and run `with jax.enable_x64(True): check_grads(...)`.
+5. **Untested Python-Free Native Host Helpers (`J-FFI-BOUNDARY`)**:
+   - **Trap**: Re-implementing pre/post-processing (RoPE / M-RoPE position IDs, letterbox math, batched NMS, `.safetensors` loaders) inside C++/Rust/Go/Edge runners without direct unit parity tests against Python JAX/NumPy references.
+   - **Fix**: Keep host helpers in a PJRT-plugin-free core module and run direct Python-vs-native numerical parity + malformed-header tests alongside 3-way `jax.jit` <-> `jax.export` <-> native runtime parity.

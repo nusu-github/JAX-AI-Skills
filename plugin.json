@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "jax-ai-skills",
   "displayName": "JAX AI Skills",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Late-2026 JAX AI Stack advisor: JAX 0.12.2+, Shardy, Flax NNX, Pathways, Orbax v1, Grain, Tokamax, Qwix, Pallas, Pyrefly, testing, TPU Sync & llm-d 1.1.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

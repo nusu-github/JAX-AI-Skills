@@ -12,6 +12,7 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 | Legacy Library / API | Audit Rule | 2026 Status | Recommended Migration Target |
 | :--- | :--- | :--- | :--- |
 | **`jax-ai-stack` metapackage** | `DEPS-001` | **Frozen at `2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`) | Pin individual packages explicitly (`jax>=0.12.2`, `flax>=0.12.12`, `optax>=0.2.9`, `orbax-checkpoint>=0.12.13`, `grain>=0.2.19`). |
+| **Core stack pins below late-2026 floor (`jax>=0.12.1`, `orbax-checkpoint>=0.11.40`)** | `DEPS-005` | **Below recommended 2026 floor** | Upgrade minimum floors where compatible (`jax>=0.12.2`, `flax>=0.12.12`, `optax>=0.2.9`, `orbax-checkpoint>=0.12.13`, `grain>=0.2.19`, `qwix>=0.1.10`, `beartype>=0.23`, `ai-edge-litert>=2.5.0`). |
 | **HF `transformers` `Flax*` (`FlaxAutoModel`, `FlaxPreTrainedModel`)** | `API-001` | **Removed** (Transformers v5, Dec 2025; PyTorch-only) | Direct **Safetensors** load (`Orbax v1 CheckpointLayout`) into **Bonsai**, **MaxText**, **EasyDeL**, **Tunix**, **Keras 3**, or run PyTorch code via **`TorchTPU` OSS (`torch_tpu`)** / **`torchax`**. |
 | **JetStream** | `DEPS-002` | **Archived read-only** (Feb 1, 2026) | **vLLM-JAX** (`vllm-project/vllm-jax`) or **SGLang-JAX** (`sgl-project/sglang-jax`) with **`llm-d 1.1` + `TPU Sync`**. |
 | **JAXopt** (`jaxopt`) | `DEPS-002` | **EOL / Unmaintained** (PyPI notice) | **Optax** (`0.2.9` L-BFGS, projections, losses) or **Optimistix** (nonlinear optimization, root finding, least squares, implicit diff). |
@@ -38,10 +39,13 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 | **Legacy XLA custom call (`register_custom_call_target`)** | `API-010` | **Replaced** | **`jax.ffi`** (`jax.ffi.ffi_call` / `register_ffi_target`) or **NVIDIA CuTe DSL** (`cutlass.jax.cutlass_call`). |
 | **Orbax v1 `save_pytree*` / `load_pytree*` / `pytree_metadata`** | `API-018` | **Deprecated** (`orbax-checkpoint 0.12.13+`) | **`ocp.save` / `ocp.save_async`**, **`ocp.load` / `ocp.load_async`**, `ocp.metadata`, or `save_checkpointables` / `load_checkpointables`. |
 | **Legacy Orbax v0 (`CheckpointManager`, `PyTreeCheckpointer`, `StandardCheckpointer`)** | `API-019` | **Superseded by v1** (`0.12.13+`) | **`orbax.checkpoint.v1`** (`from orbax.checkpoint import v1 as ocp`: `ocp.training.Checkpointer`, `ocp.save`, `ocp.load`). |
-| **`from __future__ import annotations` with runtime `jaxtyping`** | `IDIOM-004` | **Breaks runtime/trace-time shape checks** | Remove `__future__.annotations` in `jaxtyping`-checked modules (Python 3.12-3.14; PEP 649 in 3.14) and keep `FA` off in Ruff. |
+| **`orbax.checkpoint.experimental.v1` import path** | `API-020` | **Promoted to canonical `orbax.checkpoint.v1`** (`0.12.13+`) | **`from orbax.checkpoint import v1 as ocp`**. |
+| **`from __future__ import annotations` in `jaxtyping` packages** | `IDIOM-004` | **Breaks runtime/trace-time shape checks & `--jaxtyping-packages`** | Remove `__future__.annotations` across `jaxtyping`-checked packages (Python 3.12-3.14; PEP 649 in 3.14) and keep `FA` off in Ruff. |
 | **Nested `@jit` closure inside non-JIT function (`evaluate(...)`)** | `IDIOM-005` | **Per-call JIT cache miss & recompilation** | Hoist `@jax.jit` / `@nnx.jit` / `@eqx.filter_jit` functions to module top-level (or return/cache the compiled closure). |
 | **Unconditional per-step `float()` / `.item()` on `@jit` output in loop** | `IDIOM-006` | **Per-step D2H stall (`J-ASYNC-HOTPATH`)** | Keep metrics as device `jax.Array` scalars and host-convert only every `log_interval_steps` (or via `jax.debug.callback`). |
-| **`jaxtyping` declared without `beartype` / `--jaxtyping-packages`** | `IDIOM-007` | **Annotations unchecked at trace/test time** | Add `beartype>=0.23` to dev dependencies and configure `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `@jax.jit` outermost above `@jaxtyped`). |
+| **`jaxtyping` unactivated or only partially wired across modules** | `IDIOM-007` | **Annotations unchecked in undecorated modules** | Add `beartype>=0.23` to dev dependencies and configure `pytest --jaxtyping-packages=<pkg>,beartype.beartype` in `[tool.pytest.ini_options]`. |
+| **`# noqa: F821` on 1D `jaxtyping` shape strings (`Float[Array, "n"]`)** | `IDIOM-008` | **Suppresses real undefined-name errors** | Prepend a leading space on 1D axis strings (`Float[Array, " n"]`) and remove `# noqa: F821`. |
+| **Sharding tests in `tests/` without `jax_num_cpu_devices`** | `IDIOM-009` | **Bare `pytest` silently degenerates to 1 CPU** | Set `jax.config.update("jax_num_cpu_devices", 8)` at the top of `tests/conftest.py` and `assert jax.device_count() > 1`. |
 
 ## 2. Concrete Code Migration Patterns
 

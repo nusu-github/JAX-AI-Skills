@@ -16,7 +16,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable
 
@@ -45,6 +45,9 @@ CONFIG_EXTENSIONS = frozenset(
     {".yaml", ".yml", ".toml", ".json", ".cfg", ".ini", ".env", ".sh"}
 )
 
+NATIVE_MANIFEST_NAMES = frozenset({"cmakelists.txt", "go.mod"})
+PYTEST_CONFIG_NAMES = frozenset({"pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"})
+
 SEVERITY_ORDER = {"error": 3, "warning": 2, "info": 1}
 
 RULE_RECOMMENDATIONS = {
@@ -67,6 +70,12 @@ RULE_RECOMMENDATIONS = {
         "PyTorch/XLA (torch-xla / torch_xla) is deprecated on Cloud TPU (Oct 2026). "
         "Migrate to TorchTPU (torch_tpu) to stay 100% PyTorch on TPUs, torchax for "
         "staged porting, or native JAX."
+    ),
+    "DEPS-005": (
+        "Explicit version constraint is below the recommended late-2026 JAX AI Stack "
+        "floor. Upgrade minimum version pins where compatible (jax>=0.12.2, "
+        "flax>=0.12.12, optax>=0.2.9, orbax-checkpoint>=0.12.13, grain>=0.2.19, "
+        "qwix>=0.1.10, beartype>=0.23, ai-edge-litert>=2.5.0)."
     ),
     "API-001": (
         "Hugging Face transformers v5 (Dec 2025) removed all Flax* classes. "
@@ -153,6 +162,11 @@ RULE_RECOMMENDATIONS = {
         "StandardCheckpointer). Prefer orbax.checkpoint.v1 (`from orbax.checkpoint import v1 "
         "as ocp`: ocp.training.Checkpointer, ocp.save, ocp.load)."
     ),
+    "API-020": (
+        "orbax.checkpoint.experimental.v1 is available at the canonical public "
+        "orbax.checkpoint.v1 path in orbax-checkpoint 0.12.13+. Prefer "
+        "`from orbax.checkpoint import v1 as ocp`."
+    ),
     "IDIOM-001": (
         "Host sync, numpy.asarray/array conversion, or print() directly inside a "
         "@jit-decorated function stalls async device dispatch, breaks tracing, or executes "
@@ -173,8 +187,9 @@ RULE_RECOMMENDATIONS = {
     ),
     "IDIOM-004": (
         "from __future__ import annotations stringifies annotations and breaks "
-        "runtime/trace-time jaxtyping checks on PyTrees and dataclasses (J-STRONG-TYPES). "
-        "Remove __future__.annotations in jaxtyping-checked modules (Python 3.12-3.14)."
+        "runtime/trace-time jaxtyping checks on PyTrees, dataclasses, and "
+        "--jaxtyping-packages hooks (J-STRONG-TYPES). Remove __future__.annotations "
+        "in jaxtyping-checked packages (Python 3.12-3.14)."
     ),
     "IDIOM-005": (
         "Nested @jit-decorated function defined and called locally inside an outer function "
@@ -189,11 +204,23 @@ RULE_RECOMMENDATIONS = {
         "log_interval_steps cadence check or accumulate metrics on device."
     ),
     "IDIOM-007": (
-        "jaxtyping is declared/imported without a runtime typechecker (beartype) or "
-        "activation hook (--jaxtyping-packages, install_import_hook, @jaxtyped, or "
-        "@static_jaxtyping), leaving shape/dtype annotations unchecked (J-STRONG-TYPES). "
-        "Add beartype>=0.23 to dev dependencies and configure pytest "
+        "jaxtyping annotations are present without package-wide or module-level "
+        "runtime/static activation (--jaxtyping-packages, install_import_hook, "
+        "@jaxtyped, or @static_jaxtyping), leaving shape/dtype contracts unchecked "
+        "(J-STRONG-TYPES). Add beartype>=0.23 to dev dependencies and configure pytest "
         "--jaxtyping-packages=<pkg>,beartype.beartype."
+    ),
+    "IDIOM-008": (
+        "Suppressing Ruff F821 with `# noqa` on 1D jaxtyping shape annotations hides "
+        "real undefined-name bugs (J-STRONG-TYPES). Prepend a leading space in 1D axis "
+        'strings (e.g., `Float[Array, " dim"]`) and remove `# noqa: F821`.'
+    ),
+    "IDIOM-009": (
+        "Tests exercise JAX multi-device sharding/mesh APIs without configuring virtual "
+        "CPU devices (`jax_num_cpu_devices` / `JAX_NUM_CPU_DEVICES`), causing bare "
+        "`pytest` runs to degenerate silently to 1 CPU device (J-INVARIANT-TESTS, "
+        'J-SANS-IO-STEP). Set `jax.config.update("jax_num_cpu_devices", 8)` at the top '
+        "of `tests/conftest.py` and assert `jax.device_count() > 1`."
     ),
 }
 
@@ -241,7 +268,44 @@ MODERN_DEPENDENCY_PACKAGES = {
     "tpu-sync": "tpu_sync",
     "tpu-sync-jax": "tpu_sync",
     "tpu-sync-torch": "tpu_sync",
+    "ai-edge-litert": "litert",
+    "ai-edge-jax": "litert",
+    "iree-base-compiler": "iree",
+    "iree-base-runtime": "iree",
 }
+
+RECOMMENDED_VERSION_FLOORS: dict[str, tuple[int, ...]] = {
+    "jax": (0, 12, 2),
+    "jaxlib": (0, 12, 2),
+    "flax": (0, 12, 12),
+    "optax": (0, 2, 9),
+    "orbax-checkpoint": (0, 12, 13),
+    "grain": (0, 2, 19),
+    "qwix": (0, 1, 10),
+    "beartype": (0, 23, 0),
+    "ai-edge-litert": (2, 5, 0),
+}
+
+SHARDING_TEST_SYMBOLS = frozenset(
+    {
+        "jax.make_mesh",
+        "jax.sharding.make_mesh",
+        "jax.sharding.Mesh",
+        "jax.Mesh",
+        "jax.sharding.NamedSharding",
+        "jax.NamedSharding",
+        "jax.shard_map",
+        "jax.experimental.shard_map",
+        "jax.experimental.shard_map.shard_map",
+        "jax.set_mesh",
+        "jax.sharding.set_mesh",
+        "jax.lax.psum",
+        "jax.lax.all_gather",
+        "jax.lax.ppermute",
+        "jax.lax.psum_scatter",
+        "jax.lax.all_to_all",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -256,14 +320,23 @@ class Finding:
 
 @dataclass
 class _ProjectTypingTracker:
-    """Tracks repository-level jaxtyping presence vs runtime/static activation."""
+    """Tracks repository-level jaxtyping activation and multi-CPU sharding test setup."""
 
     jaxtyping_anchor: tuple[str, int, str] | None = None
-    has_activation: bool = False
+    has_package_wide_hook: bool = False
+    has_partial_activation: bool = False
+    unchecked_jaxtyping_files: list[tuple[str, int, str]] = field(default_factory=list)
+    future_annotations_files: list[tuple[str, int]] = field(default_factory=list)
+    sharding_test_anchor: tuple[str, int, str] | None = None
+    has_virtual_cpu_config: bool = False
 
     def record_jaxtyping(self, rel_file: str, line_no: int, match: str) -> None:
         if self.jaxtyping_anchor is None:
             self.jaxtyping_anchor = (rel_file, line_no, match)
+
+    def record_sharding_test(self, rel_file: str, line_no: int, match: str) -> None:
+        if self.sharding_test_anchor is None:
+            self.sharding_test_anchor = (rel_file, line_no, match)
 
 
 def normalize_pkg_name(name: str) -> str:
@@ -315,6 +388,53 @@ def package_variants(norm_name: str) -> list[str]:
     return list({norm_name, norm_name.replace("-", "_")})
 
 
+def _pad_version_tuple(
+    parts: list[int], width: int, fill: int = 0
+) -> tuple[int, ...]:
+    if len(parts) >= width:
+        return tuple(parts)
+    return tuple(parts + [fill] * (width - len(parts)))
+
+
+def _is_version_spec_below_floor(raw_spec: str, floor: tuple[int, ...]) -> bool:
+    """Return True when an explicit PEP 440 version pin/floor is below floor."""
+    cleaned = raw_spec.split("#", 1)[0].strip()
+    if not cleaned or cleaned.startswith(("-", "--")):
+        return False
+    without_marker = cleaned.split(";", 1)[0].strip()
+    if " @ " in without_marker or "://" in without_marker:
+        return False
+    rest = re.sub(
+        r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?\s*",
+        "",
+        without_marker,
+        count=1,
+    ).strip("() ")
+    if not rest:
+        return False
+
+    for clause in rest.split(","):
+        token = clause.strip()
+        m = re.match(r"^(~=|==|>=|<=|<|>|!=)\s*v?(\d+(?:\.\d+)*(?:\.\*)?)", token)
+        if not m:
+            continue
+        op, ver_str = m.group(1), m.group(2)
+        wildcard = ver_str.endswith(".*")
+        nums = [int(seg) for seg in ver_str.split(".") if seg.isdigit()]
+        if not nums:
+            continue
+        width = max(len(nums), len(floor))
+        floor_padded = _pad_version_tuple(list(floor), width, fill=0)
+        ver_padded = _pad_version_tuple(
+            nums, width, fill=(999999 if wildcard else 0)
+        )
+        if op in {">=", "==", "~=", "<="} and ver_padded < floor_padded:
+            return True
+        if op == "<" and _pad_version_tuple(nums, width, fill=0) <= floor_padded:
+            return True
+    return False
+
+
 def check_dependency_spec(
     raw_spec: str,
     rel_file: str,
@@ -331,7 +451,7 @@ def check_dependency_spec(
         if pkg == "jaxtyping":
             typing_tracker.record_jaxtyping(rel_file, line_no, raw_spec.strip())
         elif pkg in {"beartype", "typeguard"}:
-            typing_tracker.has_activation = True
+            typing_tracker.has_partial_activation = True
     if pkg == "jax-ai-stack":
         findings.append(
             Finding(
@@ -343,7 +463,8 @@ def check_dependency_spec(
                 recommendation=RULE_RECOMMENDATIONS["DEPS-001"],
             )
         )
-    elif pkg in EOL_PACKAGES:
+        return
+    if pkg in EOL_PACKAGES:
         findings.append(
             Finding(
                 rule_id="DEPS-002",
@@ -354,7 +475,8 @@ def check_dependency_spec(
                 recommendation=RULE_RECOMMENDATIONS["DEPS-002"],
             )
         )
-    elif pkg in HAIKU_PACKAGES:
+        return
+    if pkg in HAIKU_PACKAGES:
         findings.append(
             Finding(
                 rule_id="DEPS-003",
@@ -365,7 +487,8 @@ def check_dependency_spec(
                 recommendation=RULE_RECOMMENDATIONS["DEPS-003"],
             )
         )
-    elif pkg in DEPRECATED_TPU_TORCH_PACKAGES:
+        return
+    if pkg in DEPRECATED_TPU_TORCH_PACKAGES:
         findings.append(
             Finding(
                 rule_id="DEPS-004",
@@ -376,10 +499,26 @@ def check_dependency_spec(
                 recommendation=RULE_RECOMMENDATIONS["DEPS-004"],
             )
         )
-    elif pkg in MODERN_DEPENDENCY_PACKAGES:
+        return
+
+    if pkg in MODERN_DEPENDENCY_PACKAGES:
         sig = MODERN_DEPENDENCY_PACKAGES[pkg]
         if sig:
             modern_signals.add(sig)
+
+    floor = RECOMMENDED_VERSION_FLOORS.get(pkg)
+    if floor is not None and _is_version_spec_below_floor(raw_spec, floor):
+        floor_str = ".".join(str(x) for x in floor[:2] if floor == (0, 23, 0)) if floor == (0, 23, 0) else ".".join(str(x) for x in floor)
+        findings.append(
+            Finding(
+                rule_id="DEPS-005",
+                severity="info",
+                file=rel_file,
+                line=line_no,
+                match=f"{raw_spec.strip()} (recommended >={floor_str})",
+                recommendation=RULE_RECOMMENDATIONS["DEPS-005"],
+            )
+        )
 
 
 def audit_requirements_txt(
@@ -769,6 +908,14 @@ def _check_canonical_symbol(
         modern_signals.add("jax.thread_guard")
     elif symbol == "hypothesis" or symbol.startswith("hypothesis."):
         modern_signals.add("hypothesis")
+    elif symbol in {"ai_edge_litert", "ai_edge_jax"} or symbol.startswith(
+        ("ai_edge_litert.", "ai_edge_jax.")
+    ):
+        modern_signals.add("litert")
+    elif symbol in {"iree.compiler", "iree.runtime"} or symbol.startswith(
+        ("iree.compiler.", "iree.runtime.")
+    ):
+        modern_signals.add("iree")
 
     # API deprecation rules
     if symbol.startswith("transformers."):
@@ -1632,6 +1779,121 @@ def _check_loop_host_syncs(
                     stack.append(child)
 
 
+def _is_test_rel_path(rel_file: str) -> bool:
+    """Return True if rel_file is a pytest test file or conftest.py."""
+    p = Path(rel_file)
+    low_name = p.name.lower()
+    if (
+        low_name == "conftest.py"
+        or low_name.startswith("test_")
+        or low_name.endswith("_test.py")
+    ):
+        return True
+    return any(part.lower() in {"test", "tests"} for part in p.parts[:-1])
+
+
+def _type_checking_node_ids(tree: ast.AST) -> set[int]:
+    """Return AST node IDs inside `if TYPE_CHECKING:` blocks."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+            isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+        )
+        if is_tc:
+            for stmt in node.body:
+                for sub in ast.walk(stmt):
+                    ids.add(id(sub))
+    return ids
+
+
+def _is_sharding_test_symbol(symbol: str) -> bool:
+    if symbol in SHARDING_TEST_SYMBOLS:
+        return True
+    return any(symbol.startswith(f"{base}.") for base in SHARDING_TEST_SYMBOLS)
+
+
+def _scan_native_runtime_signals_text(text: str, modern_signals: set[str]) -> None:
+    """Populate zero-noise modern_signals from native/config manifests."""
+    pjrt_re = re.compile(
+        r"\b(?:pjrt_c_api|GetPjRtApi|PJRT_Client_Create|gopjrt)\b"
+    )
+    iree_re = re.compile(r"\b(?:iree-compile|iree-runtime|iree_vm|iree/runtime)\b")
+    litert_re = re.compile(
+        r"\b(?:ai-edge-litert|ai_edge_litert|litert_lm|ml_drift|ml-drift)\b",
+        re.I,
+    )
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", "//")):
+            continue
+        if pjrt_re.search(stripped):
+            modern_signals.add("pjrt_c_api")
+        if iree_re.search(stripped):
+            modern_signals.add("iree")
+        if litert_re.search(stripped):
+            modern_signals.add("litert")
+
+
+def audit_native_runtime_manifest(path: Path, modern_signals: set[str]) -> None:
+    """Record native Python-free runtime signals from CMakeLists.txt or go.mod."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    _scan_native_runtime_signals_text(text, modern_signals)
+
+
+def _check_jaxtyping_noqa_f821(
+    tree: ast.AST,
+    source_lines: list[str],
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Check IDIOM-008: `# noqa: F821` suppressing 1D jaxtyping shape strings."""
+    if not any(
+        val == "jaxtyping" or val.startswith("jaxtyping.")
+        for val in aliases.values()
+    ):
+        return
+    subscript_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Subscript):
+            continue
+        resolved = _resolve_attr_chain(node.value, aliases)
+        if resolved and resolved.startswith("jaxtyping."):
+            end_ln = getattr(node, "end_lineno", None) or node.lineno
+            for ln in range(node.lineno, end_ln + 1):
+                subscript_lines.add(ln)
+
+    if not subscript_lines:
+        return
+
+    noqa_re = re.compile(r"#\s*noqa(?:\s*:\s*([A-Za-z0-9_,\s]+))?", re.I)
+    for ln in sorted(subscript_lines):
+        if not (1 <= ln <= len(source_lines)):
+            continue
+        raw_line = source_lines[ln - 1]
+        m = noqa_re.search(raw_line)
+        if not m:
+            continue
+        codes = m.group(1)
+        if codes is None or re.search(r"\b(?:F821|F)\b", codes, re.I):
+            findings.append(
+                Finding(
+                    rule_id="IDIOM-008",
+                    severity="info",
+                    file=rel_file,
+                    line=ln,
+                    match=raw_line.strip()[:120],
+                    recommendation=RULE_RECOMMENDATIONS["IDIOM-008"],
+                )
+            )
+
+
 def audit_python_file(
     path: Path,
     rel_file: str,
@@ -1661,13 +1923,28 @@ def audit_python_file(
         )
         return
 
+    is_test_file = _is_test_rel_path(rel_file)
+    if typing_tracker is not None:
+        if re.search(
+            r"\b(?:jax_num_cpu_devices|JAX_NUM_CPU_DEVICES|set_n_cpu_devices)\b",
+            source,
+        ) or (
+            is_test_file and "xla_force_host_platform_device_count" in source
+        ):
+            typing_tracker.has_virtual_cpu_config = True
+
     doc_ids = _docstring_node_ids(tree)
+    tc_ids = _type_checking_node_ids(tree)
     aliases: dict[str, str] = {}
     future_annotations_line: int | None = None
-    uses_runtime_jaxtyping = False
-    has_static_or_runtime_typechecker = False
+    uses_file_jaxtyped = False
+    uses_package_import_hook = False
+    uses_static_jaxtyping = False
+    imports_typechecker = False
+    runtime_jaxtyping_import: tuple[int, str] | None = None
 
     for node in ast.walk(tree):
+        in_type_checking = id(node) in tc_ids
         if isinstance(node, ast.Import):
             for alias in node.names:
                 raw_stmt = f"import {alias.name}" + (
@@ -1678,11 +1955,28 @@ def audit_python_file(
                     aliases[alias.asname] = alias.name
                 else:
                     aliases[top] = top
-                if typing_tracker is not None:
-                    if top == "jaxtyping":
+                if top == "jaxtyping" and not in_type_checking:
+                    if typing_tracker is not None:
                         typing_tracker.record_jaxtyping(rel_file, node.lineno, raw_stmt)
-                    elif top in {"beartype", "typeguard", "pyrefly_extensions"}:
-                        has_static_or_runtime_typechecker = True
+                    if runtime_jaxtyping_import is None:
+                        runtime_jaxtyping_import = (node.lineno, raw_stmt)
+                elif top in {"beartype", "typeguard"}:
+                    imports_typechecker = True
+                elif top == "pyrefly_extensions":
+                    uses_static_jaxtyping = True
+                if alias.name == "orbax.checkpoint.experimental.v1" or (
+                    alias.name.startswith("orbax.checkpoint.experimental.v1.")
+                ):
+                    findings.append(
+                        Finding(
+                            rule_id="API-020",
+                            severity="info",
+                            file=rel_file,
+                            line=node.lineno,
+                            match=raw_stmt,
+                            recommendation=RULE_RECOMMENDATIONS["API-020"],
+                        )
+                    )
                 _check_import_pkg_deprecations(
                     top, raw_stmt, rel_file, node.lineno, findings
                 )
@@ -1700,15 +1994,46 @@ def audit_python_file(
                         future_annotations_line = node.lineno
                 continue
             top = mod.split(".", 1)[0]
-            if typing_tracker is not None:
-                if top == "jaxtyping":
-                    typing_tracker.record_jaxtyping(
-                        rel_file, node.lineno, f"from {mod} import ..."
+            raw_from = f"from {mod} import ..."
+            if top == "jaxtyping" and not in_type_checking:
+                if typing_tracker is not None:
+                    typing_tracker.record_jaxtyping(rel_file, node.lineno, raw_from)
+                if runtime_jaxtyping_import is None:
+                    runtime_jaxtyping_import = (node.lineno, raw_from)
+            elif top in {"beartype", "typeguard"}:
+                imports_typechecker = True
+            elif top == "pyrefly_extensions":
+                uses_static_jaxtyping = True
+
+            if mod == "orbax.checkpoint.experimental.v1" or mod.startswith(
+                "orbax.checkpoint.experimental.v1."
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="API-020",
+                        severity="info",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=raw_from,
+                        recommendation=RULE_RECOMMENDATIONS["API-020"],
                     )
-                elif top in {"beartype", "typeguard", "pyrefly_extensions"}:
-                    has_static_or_runtime_typechecker = True
+                )
+            elif mod == "orbax.checkpoint.experimental" and any(
+                a.name == "v1" for a in node.names
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="API-020",
+                        severity="info",
+                        file=rel_file,
+                        line=node.lineno,
+                        match="from orbax.checkpoint.experimental import v1",
+                        recommendation=RULE_RECOMMENDATIONS["API-020"],
+                    )
+                )
+
             _check_import_pkg_deprecations(
-                top, f"from {mod} import ...", rel_file, node.lineno, findings
+                top, raw_from, rel_file, node.lineno, findings
             )
             non_star_names = [a.name for a in node.names if a.name != "*"]
             skip_parent_pallas_check = (
@@ -1722,7 +2047,7 @@ def audit_python_file(
             if not skip_parent_pallas_check:
                 _check_canonical_symbol(
                     mod,
-                    f"from {mod} import ...",
+                    raw_from,
                     rel_file,
                     node.lineno,
                     findings,
@@ -1734,10 +2059,12 @@ def audit_python_file(
                 full = f"{mod}.{alias.name}"
                 local = alias.asname or alias.name
                 aliases[local] = full
-                if full in {"jaxtyping.jaxtyped", "jaxtyping.install_import_hook"}:
-                    uses_runtime_jaxtyping = True
+                if full == "jaxtyping.jaxtyped":
+                    uses_file_jaxtyped = True
+                elif full == "jaxtyping.install_import_hook":
+                    uses_package_import_hook = True
                 if alias.name == "static_jaxtyping":
-                    has_static_or_runtime_typechecker = True
+                    uses_static_jaxtyping = True
                 raw_stmt = f"from {mod} import {alias.name}"
                 _check_canonical_symbol(
                     full, raw_stmt, rel_file, node.lineno, findings, modern_signals
@@ -1755,10 +2082,37 @@ def audit_python_file(
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             resolved = _resolve_attr_chain(node, aliases)
-            if resolved in {"jaxtyping.jaxtyped", "jaxtyping.install_import_hook"}:
-                uses_runtime_jaxtyping = True
+            if resolved == "jaxtyping.jaxtyped":
+                uses_file_jaxtyped = True
+            elif resolved == "jaxtyping.install_import_hook":
+                uses_package_import_hook = True
             if node.attr == "static_jaxtyping":
-                has_static_or_runtime_typechecker = True
+                uses_static_jaxtyping = True
+            if (
+                node.attr == "v1"
+                and resolved == "orbax.checkpoint.experimental.v1"
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="API-020",
+                        severity="info",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=ast.unparse(node) if hasattr(ast, "unparse") else resolved,
+                        recommendation=RULE_RECOMMENDATIONS["API-020"],
+                    )
+                )
+            if (
+                typing_tracker is not None
+                and is_test_file
+                and resolved
+                and _is_sharding_test_symbol(resolved)
+            ):
+                typing_tracker.record_sharding_test(
+                    rel_file,
+                    node.lineno,
+                    ast.unparse(node) if hasattr(ast, "unparse") else resolved,
+                )
             if id(node) not in resolved_attr_children:
                 if resolved:
                     _check_canonical_symbol(
@@ -1806,10 +2160,19 @@ def audit_python_file(
                 )
 
         elif isinstance(node, ast.Name):
-            if node.id in {"jaxtyped", "install_import_hook"}:
-                uses_runtime_jaxtyping = True
+            if node.id == "jaxtyped":
+                uses_file_jaxtyped = True
+            elif node.id == "install_import_hook":
+                uses_package_import_hook = True
             if node.id == "static_jaxtyping":
-                has_static_or_runtime_typechecker = True
+                uses_static_jaxtyping = True
+            if (
+                typing_tracker is not None
+                and is_test_file
+                and node.id in aliases
+                and _is_sharding_test_symbol(aliases[node.id])
+            ):
+                typing_tracker.record_sharding_test(rel_file, node.lineno, node.id)
             if node.id == "register_custom_call_target":
                 findings.append(
                     Finding(
@@ -1909,22 +2272,46 @@ def audit_python_file(
                     )
                 )
 
-    if typing_tracker is not None and (
-        uses_runtime_jaxtyping or has_static_or_runtime_typechecker
-    ):
-        typing_tracker.has_activation = True
+    file_has_jaxtyping_check = (
+        uses_file_jaxtyped or uses_package_import_hook or uses_static_jaxtyping
+    )
+    if typing_tracker is not None:
+        if uses_package_import_hook or uses_static_jaxtyping:
+            typing_tracker.has_package_wide_hook = True
+        if uses_file_jaxtyped or imports_typechecker:
+            typing_tracker.has_partial_activation = True
+        if (
+            runtime_jaxtyping_import is not None
+            and not is_test_file
+            and not file_has_jaxtyping_check
+        ):
+            jt_ln, jt_stmt = runtime_jaxtyping_import
+            typing_tracker.unchecked_jaxtyping_files.append((rel_file, jt_ln, jt_stmt))
 
-    if future_annotations_line is not None and uses_runtime_jaxtyping:
-        findings.append(
-            Finding(
-                rule_id="IDIOM-004",
-                severity="warning",
-                file=rel_file,
-                line=future_annotations_line,
-                match="from __future__ import annotations with runtime jaxtyping",
-                recommendation=RULE_RECOMMENDATIONS["IDIOM-004"],
+    if future_annotations_line is not None:
+        if (
+            uses_file_jaxtyped
+            or uses_package_import_hook
+            or runtime_jaxtyping_import is not None
+        ):
+            findings.append(
+                Finding(
+                    rule_id="IDIOM-004",
+                    severity="warning",
+                    file=rel_file,
+                    line=future_annotations_line,
+                    match="from __future__ import annotations with runtime jaxtyping",
+                    recommendation=RULE_RECOMMENDATIONS["IDIOM-004"],
+                )
             )
-        )
+        elif typing_tracker is not None and not is_test_file:
+            typing_tracker.future_annotations_files.append(
+                (rel_file, future_annotations_line)
+            )
+
+    _check_jaxtyping_noqa_f821(
+        tree, source.splitlines(), aliases, rel_file, findings
+    )
 
     mesh_constructor_symbols = {
         "jax.sharding.Mesh",
@@ -1992,6 +2379,7 @@ def audit_config_flags(
     path: Path,
     rel_file: str,
     findings: list[Finding],
+    modern_signals: set[str],
     typing_tracker: _ProjectTypingTracker | None = None,
 ) -> None:
     """Scan non-Python config/shell files for retired or removed JAX flags."""
@@ -1999,6 +2387,8 @@ def audit_config_flags(
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
+    _scan_native_runtime_signals_text(text, modern_signals)
+    is_pytest_cfg = Path(rel_file).name.lower() in PYTEST_CONFIG_NAMES
     flag_pat = re.compile(
         r"(?:jax_use_shardy_partitioner|--[A-Za-z0-9_-]*gspmd\b|use_gspmd|enable_gspmd|"
         r"""["']\s*gspmd\s*["']|[:=]\s*gspmd\b)""",
@@ -2012,8 +2402,14 @@ def audit_config_flags(
         stripped = raw.strip()
         if not stripped or stripped.startswith(("#", "//")):
             continue
-        if typing_tracker is not None and "jaxtyping-packages" in stripped:
-            typing_tracker.has_activation = True
+        if typing_tracker is not None:
+            if "jaxtyping-packages" in stripped:
+                typing_tracker.has_package_wide_hook = True
+            if is_pytest_cfg and re.search(
+                r"\b(?:jax_num_cpu_devices|JAX_NUM_CPU_DEVICES|xla_force_host_platform_device_count)\b",
+                stripped,
+            ):
+                typing_tracker.has_virtual_cpu_config = True
         if flag_pat.search(stripped):
             findings.append(
                 Finding(
@@ -2054,6 +2450,8 @@ def _should_scan_file(path: Path) -> bool:
     if name in {"pyproject.toml", "setup.cfg", "setup.py"} or _is_requirements_file(
         path
     ):
+        return True
+    if name in NATIVE_MANIFEST_NAMES:
         return True
     if path.suffix.lower() in CONFIG_EXTENSIONS:
         return True
@@ -2109,6 +2507,8 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
             audit_setup_py(
                 fpath, rel_file, findings, modern_signals, typing_tracker
             )
+        elif name in NATIVE_MANIFEST_NAMES:
+            audit_native_runtime_manifest(fpath, modern_signals)
 
         if suffix == ".py":
             audit_python_file(
@@ -2121,24 +2521,82 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
             )
 
         if suffix in CONFIG_EXTENSIONS:
-            audit_config_flags(fpath, rel_file, findings, typing_tracker)
-
-    if (
-        typing_tracker is not None
-        and typing_tracker.jaxtyping_anchor is not None
-        and not typing_tracker.has_activation
-    ):
-        rel_f, line_n, match_s = typing_tracker.jaxtyping_anchor
-        findings.append(
-            Finding(
-                rule_id="IDIOM-007",
-                severity="info",
-                file=rel_f,
-                line=line_n,
-                match=match_s,
-                recommendation=RULE_RECOMMENDATIONS["IDIOM-007"],
+            audit_config_flags(
+                fpath, rel_file, findings, modern_signals, typing_tracker
             )
-        )
+
+    if typing_tracker is not None:
+        if (
+            typing_tracker.jaxtyping_anchor is not None
+            and not typing_tracker.has_package_wide_hook
+        ):
+            if not typing_tracker.has_partial_activation:
+                rel_f, line_n, match_s = typing_tracker.jaxtyping_anchor
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-007",
+                        severity="info",
+                        file=rel_f,
+                        line=line_n,
+                        match=match_s,
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-007"],
+                    )
+                )
+            else:
+                for rel_f, line_n, match_s in typing_tracker.unchecked_jaxtyping_files:
+                    findings.append(
+                        Finding(
+                            rule_id="IDIOM-007",
+                            severity="info",
+                            file=rel_f,
+                            line=line_n,
+                            match=(
+                                f"{match_s} (unchecked without @jaxtyped or "
+                                "--jaxtyping-packages)"
+                            ),
+                            recommendation=RULE_RECOMMENDATIONS["IDIOM-007"],
+                        )
+                    )
+
+        if (
+            typing_tracker.has_package_wide_hook
+            or typing_tracker.jaxtyping_anchor is not None
+        ):
+            fa_sev = (
+                "warning" if typing_tracker.has_package_wide_hook else "info"
+            )
+            fa_match = (
+                "from __future__ import annotations in --jaxtyping-packages repository"
+                if typing_tracker.has_package_wide_hook
+                else "from __future__ import annotations in repository using jaxtyping"
+            )
+            for rel_f, fa_ln in typing_tracker.future_annotations_files:
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-004",
+                        severity=fa_sev,
+                        file=rel_f,
+                        line=fa_ln,
+                        match=fa_match,
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-004"],
+                    )
+                )
+
+        if (
+            typing_tracker.sharding_test_anchor is not None
+            and not typing_tracker.has_virtual_cpu_config
+        ):
+            sh_file, sh_line, sh_match = typing_tracker.sharding_test_anchor
+            findings.append(
+                Finding(
+                    rule_id="IDIOM-009",
+                    severity="info",
+                    file=sh_file,
+                    line=sh_line,
+                    match=f"{sh_match} without jax_num_cpu_devices in tests/conftest.py",
+                    recommendation=RULE_RECOMMENDATIONS["IDIOM-009"],
+                )
+            )
 
     # Deduplicate findings by (rule_id, file, line) while preserving deterministic order
     seen: set[tuple[str, str, int]] = set()

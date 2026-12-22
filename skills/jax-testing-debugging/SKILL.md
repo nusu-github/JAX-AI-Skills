@@ -17,18 +17,19 @@ license: Apache-2.0
 
 Build fast, deterministic CPU-first test suites (`J-INVARIANT-TESTS`, `J-SANS-IO-STEP`), isolate `@jax.jit` numerical or tracing failures without stalling multi-host collectives, pinpoint slow XLA compilations, and measure true accelerator timings.
 
-- `pytest` & CI architecture, virtual CPU meshes, tolerances, autodiff/Hypothesis, Pallas `interpret=True`, and Orbax/Grain resume parity: [Pytest, CI & Invariant Recipes](references/pytest-ci-and-invariants.md)
+- `pytest` & CI architecture, virtual CPU meshes, tolerances, autodiff/Hypothesis, Pallas `interpret=True`, Orbax/Grain resume parity, and the **5 AI/CI Test-Authoring Mirages Checklist**: [Pytest, CI & Invariant Recipes](references/pytest-ci-and-invariants.md)
 - Functional `checkify` assertions, NaN/PDB debugging, re-tracing & `eqn_count_pprof` flamegraphs, and microbenchmarking: [Debugging, Re-Tracing & Benchmarking](references/debugging-retracing-and-benchmarking.md)
 
 ## 1. Testing, Debugging & Benchmarking Decision Tree
 
 | Goal / Symptom | Recommended Tooling | Key Guardrail |
 | :--- | :--- | :--- |
-| **Multi-device sharding tests in CI (no GPU/TPU)** | `jax.config.update("jax_num_cpu_devices", 8)` in `tests/conftest.py` | Must run **before** `jax.devices()` initializes the CPU backend (`JAX_NUM_CPU_DEVICES=8` in env). |
+| **Multi-device sharding tests in CI (no GPU/TPU)** | `jax.config.update("jax_num_cpu_devices", 8)` in `tests/conftest.py` (`IDIOM-009`) | Must run **before** `jax.devices()` initializes the CPU backend (`JAX_NUM_CPU_DEVICES=8` in env) + `assert jax.device_count() > 1`. |
 | **Catch silent leaks, key reuse, implicit casts/transfers** | `check_tracer_leaks`, `debug_key_reuse`, `numpy_rank_promotion("raise")`, `numpy_dtype_promotion("strict")`, `transfer_guard("disallow")` | Enable via `pytest` fixtures in CI; disable in production hot loops. |
-| **Verify math, autodiff & trace count (`J-INVARIANT-TESTS`)** | `jax.eval_shape`, 1-dev vs N-dev parity, `jax.test_util.check_grads` (`enable_x64`), `@chex.all_variants`, `chex.assert_max_traces` | Never write tautological tests mirroring constants; wrap `@jax.jit` **above** `@chex.assert_max_traces(n=1)`. |
+| **Verify math, autodiff & trace count (`J-INVARIANT-TESTS`)** | `jax.eval_shape`, 1-dev vs N-dev parity, `jax.test_util.check_grads` (`enable_x64`), `@chex.all_variants`, `chex.assert_max_traces` | Never write tautological or shape-only sharding tests; wrap `@jax.jit` **above** `@chex.assert_max_traces(n=1)`. |
 | **Test Pallas TPU/GPU kernels on CPU CI** | `pl.pallas_call(..., interpret=True)` + `pl.enable_debug_checks(True)` | Simulates grid/BlockSpec/VMEM execution in Python/NumPy on CPU in < 1s without TPU/GPU hardware. |
-| **Verify checkpoint & dataloader fault recovery** | 4-step continuous run vs 2-step `Orbax v1` + `Grain` save -> resharded restore -> 2-step resume | Assert exact loss/weight parity across mesh resharding boundaries. |
+| **Verify checkpoint & dataloader fault recovery** | 4-step continuous run vs 2-step `Orbax v1` + `Grain` atomic `save_checkpointables` -> resharded restore -> 2-step resume | Assert exact loss/weight parity across mesh resharding boundaries (`ShapeDtypeStruct` abstract target). |
+| **Verify Python-free native runtimes (`J-FFI-BOUNDARY`)** | 3-way `jax.jit` <-> `jax.export` <-> native binary parity + plugin-free `--check-artifacts` / host-helper tests | Pass every generated/corrupted fixture (`bad.safetensors`) to the parser; never settle for zero-arg CLI `"Usage:"` checks. |
 | **Runtime value/NaN/OOB checks inside `@jax.jit`** | `jax.experimental.checkify` (`checkify.check`, `errors=checkify.all_checks`) | Functional & multi-host safe; `jax_debug_nans` / `jax_disable_jit` are single-process only (can hang multi-host collectives). |
 | **Unexpected recompilation or slow XLA compile** | `JAX_LOG_COMPILES=1`, `JAX_EXPLAIN_CACHE_MISSES=1`, `jax_dump_ir_modes="eqn_count_pprof"` + `pprof -top` | `eqn_count_pprof` aggregates jaxpr equations by Python line to expose unrolled Python loops immediately. |
 | **Microbenchmarking a JAX function** | Warmup call -> `jax.block_until_ready(out)` -> pre-placed device inputs -> matching `float32` dtypes | Never time the first JIT call, omit `block_until_ready()`, or compare JAX `float32` against NumPy `float64`. |
@@ -68,6 +69,7 @@ def rms_linear(w: jax.Array, x: jax.Array) -> jax.Array:
   return (x / rms) @ w
 
 def test_sharding_parity_autodiff_and_single_trace():
+  assert jax.device_count() == 8  # Fail loudly if virtual CPU setup was skipped
   mesh = jax.make_mesh((4, 2), ("dp", "tp"))
   w = jax.random.normal(jax.random.key(0), (16, 32), dtype=jnp.float32)
   x = jax.random.normal(jax.random.key(1), (8, 16), dtype=jnp.float32)
@@ -102,7 +104,9 @@ def test_sharding_parity_autodiff_and_single_trace():
 
 ## 3. Anti-Pattern Checklist
 
-- **Never** set `jax_num_cpu_devices` (or `XLA_FLAGS`) *after* `jax.devices()` or array allocation has already initialized the PJRT CPU backend; configure it at the top of `tests/conftest.py` or via `JAX_NUM_CPU_DEVICES=8`.
+- **Never** leave generated test tensors or corrupted files (`bad.safetensors`) unused while invoking a native runner with zero arguments to check `"Usage:"` (`Dead-Input` mirage); pass every fixture into the target parser/validator and assert its specific error code.
+- **Never** rely solely on manual `README` `XLA_FLAGS` or set `jax_num_cpu_devices` *after* `jax.devices()` initializes PJRT (`IDIOM-009`); configure `tests/conftest.py` up front, assert `jax.device_count() > 1`, and check 1-dev vs. N-dev numerical parity (never `.shape`/`isfinite` alone).
+- **Never** leave `jaxtyping` partially wired (decorating one function with `@jaxtyped` without `--jaxtyping-packages`, keeping `from __future__ import annotations` in submodules, or silencing 1D shapes with `# noqa: F821` instead of leading-space `" dim"`, `IDIOM-004`/`007`/`008`).
 - **Never** place `@chex.assert_max_traces(n=1)` *outside* `@jax.jit` (it would count Python invocations rather than XLA traces).
 - **Never** write Python `assert x > 0` on traced values inside `@jax.jit` (raises `TracerBoolConversionError`); use `jax.experimental.checkify`.
 - **Never** enable `jax_debug_nans` or `jax_disable_jit` on multi-controller multi-host jobs (one host raising a Python exception while peers wait in a collective hangs the cluster).

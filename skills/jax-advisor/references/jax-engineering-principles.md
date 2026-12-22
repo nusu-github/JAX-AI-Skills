@@ -55,7 +55,9 @@ Expose one canonical implementation path per module. Treat `flax.nnx.bridge` (du
 
 **Why:** Embedding numerical or business logic inside FFI glue couples domain algorithms to ABI internals and blocks standalone testing.
 
-Keep domain math and numerical algorithms in JAX or a standalone core library; FFI wrappers **must** only marshal buffer descriptors, validate shapes/dtypes/layouts, and translate error statuses. This applies equally to in-process `jax.ffi` handlers (`register_ffi_target` / `ffi_call`) and Python-free **Direct PJRT C API** or **XSE** binaries in C++, Rust, or Go (where logic lives in the exported StableHLO graph or core module).
+Keep domain math and numerical algorithms in JAX/StableHLO or a standalone PJRT-plugin-free core library; FFI wrappers **must** only marshal buffer descriptors, validate shapes/dtypes/layouts/alignment, and translate error statuses. This applies equally to in-process `jax.ffi` handlers (`register_ffi_target` / `ffi_call`) and Python-free **Direct PJRT C API**, **XSE**, **LiteRT / `ML Drift`**, or **IREE** binaries in any host language (C++, Rust, Go, Swift/Kotlin, C#, WASM):
+- Validate untrusted `.safetensors` / artifact headers with **checked 64-bit integer multiplication** (`prod(shape) * dtype_bytes`) **before** `dlopen`ing accelerator PJRT plugins (or expose a plugin-free `--check-artifacts` mode for CPU CI).
+- Pass explicit `preallocate=false` / `memory_fraction` options to `PJRT_Client_Create` (`XLA_PYTHON_CLIENT_PREALLOCATE` is Python-only), and run direct Python-vs-native unit parity tests on any host pre/post-processing helpers.
 
 <a id="J-STRONG-TYPES"></a>
 ### J-STRONG-TYPES: Typed PyTrees, Two-Layer Type Checking (`Pyrefly` + `jaxtyping`), `Ruff`, and `AxisType.Explicit` (`must` / `should`)
@@ -67,9 +69,9 @@ Keep domain math and numerical algorithms in JAX or a standalone core library; F
    - **`Pyrefly` (`pyrefly>=1.5`, Default)**: Standard static checker adopted upstream across `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`, with optional `@static_jaxtyping` static tensor-shape inference. Always configure `[tool.pyrefly]` explicitly so CLI runs do not fall back to a minimal unconfigured preset.
    - **Contextual Alternatives**: Use **`Pyright` / `basedpyright`** for **Equinox / SciML** codebases (setting `reportIncompatibleVariableOverride = false` for `eqx.AbstractVar`), or **`ty` (`ty>=1.5`)** when standardizing on an all-Astral `uv` + `ruff` + `ty` stack or incremental CI baselines (`ty check --update-baseline`). Never use **`pytype`** (archived March 2026, frozen at `2024.10.11`, Python `<=3.12`).
 3. **Layer 2 — Trace-Time / Test-Time Shape & Dtype Checking (`jaxtyping` + `beartype`)**:
-   - Prefer `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `install_import_hook`) in test suites for zero-overhead package-wide checks. When decorating compiled boundaries directly, place `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` (`must` so checks run once at trace time), and **must** omit `from __future__ import annotations` (`IDIOM-004`).
+   - Prefer `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `install_import_hook`) in test suites for zero-overhead package-wide checks (avoid leaving sibling `types.py` / `losses.py` modules unchecked when only one module uses `@jaxtyped`, `IDIOM-007`). When decorating compiled boundaries directly, place `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` (`must` so checks run once at trace time, `IDIOM-003`), and **must** omit `from __future__ import annotations` across `jaxtyping`-checked packages (`IDIOM-004`).
 4. **JAX-Safe `Ruff` Configuration (`ruff>=0.17.8`)**:
-   - Enable `select = ["E", "F", "I", "UP", "B"]` (`B023` catches Python loop-variable closure bugs inside `lax.cond` / `jit`), ignore `"F722"` (multi-axis `jaxtyping` strings) plus `"E731"`/`"E741"` (idiomatic `jax.tree.map` lambdas and math names), prepend a leading space on 1D shapes (`Float[Array, " dim"]`) instead of disabling `"F821"`, and never enable `"FA"` (`flake8-future-annotations`).
+   - Enable `select = ["E", "F", "I", "UP", "B"]` (`B023` catches Python loop-variable closure bugs inside `lax.cond` / `jit`), ignore `"F722"` (multi-axis `jaxtyping` strings) plus `"E731"`/`"E741"` (idiomatic `jax.tree.map` lambdas and math names), prepend a leading space on 1D shapes (`Float[Array, " dim"]`) instead of `# noqa: F821` (`IDIOM-008`), and never enable `"FA"` (`flake8-future-annotations`).
 
 ```toml
 # pyproject.toml (recommended late-2026 JAX lint + 2-layer typing setup)
@@ -127,14 +129,14 @@ Document *why* each hardware- or compiler-coupled constant was chosen and *what 
 
 **Why:** Coupling compiled step functions to filesystems, dataloaders, or remote logging prevents fast local CPU tests and tangles compilation boundaries with side effects.
 
-Keep `loss_fn`, `train_step`, and `eval_step` strictly pure over PyTrees and arrays (`(state, batch, key) -> (next_state, metrics)`). Run **Grain** pipelines, **Orbax v1** / GCS / Lustre checkpoints, and telemetry logging outside `@jax.jit`. This enables fast local distributed CPU tests via `jax.config.update("jax_num_cpu_devices", 8)` (or `JAX_NUM_CPU_DEVICES=8` before backend initialization).
+Keep `loss_fn`, `train_step`, and `eval_step` strictly pure over PyTrees and arrays (`(state, batch, key) -> (next_state, metrics)`). Run **Grain** pipelines, **Orbax v1** / GCS / Lustre checkpoints, and telemetry logging outside `@jax.jit`. This enables fast local distributed CPU tests via `jax.config.update("jax_num_cpu_devices", 8)` at the top of `tests/conftest.py` (`IDIOM-009`, or `JAX_NUM_CPU_DEVICES=8` before backend initialization).
 
 <a id="J-INVARIANT-TESTS"></a>
 ### J-INVARIANT-TESTS: Test Mathematical, Compilation, and Sharding Invariants — Never Tautologies (`must` / `should`)
 
-**Why:** Tests that mirror hardcoded constants or copy production formulas pass even when autodiff, sharding, or exports silently break.
+**Why:** Tests that mirror hardcoded constants, check `.shape` on a single CPU device, or generate adversarial files without passing them to the parser pass even when autodiff, sharding, or native runtimes silently break.
 
-Verify behavioral invariants, numerical properties, and compilation contracts rather than restating formulas (see [jax-testing-debugging](../../jax-testing-debugging/SKILL.md) for full `pytest` CI fixtures, `Hypothesis` property tests, `jax.experimental.checkify` functional runtime assertions, Pallas `interpret=True` + `pl.enable_debug_checks(True)` CPU testing, `eqn_count_pprof` re-trace diagnosis, and 5-rule microbenchmarking; note that `jax_debug_nans` / `jax_disable_jit` hang multi-controller collectives when only one host hits a NaN):
+Verify behavioral invariants, numerical properties, and cross-runtime contracts rather than restating formulas or settling for zero-arg CLI `"Usage:"` smoke checks (see [jax-testing-debugging](../../jax-testing-debugging/SKILL.md) for full `pytest` CI fixtures, the **5 AI/CI Test-Authoring Mirages Checklist**, `Hypothesis` property tests, `jax.experimental.checkify` functional runtime assertions, Pallas `interpret=True` + `pl.enable_debug_checks(True)` CPU testing, atomic Orbax/Grain resharded resume parity, `eqn_count_pprof` re-trace diagnosis, and 5-rule microbenchmarking; note that `jax_debug_nans` / `jax_disable_jit` hang multi-controller collectives when only one host hits a NaN):
 
 ```python
 import chex
@@ -144,8 +146,10 @@ import jax.numpy as jnp
 import jax.test_util
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
-# Configure virtual CPU devices in conftest.py before backend init:
+# Configure virtual CPU devices in tests/conftest.py before backend init (IDIOM-009):
 # jax.config.update("jax_num_cpu_devices", 8)  # or JAX_NUM_CPU_DEVICES=8
+assert jax.device_count() > 1  # Prevent silent 1-CPU degeneration on bare pytest
+
 def loss_fn(w, x):
   return jnp.mean(jnp.tanh(x @ w) ** 2)
 
@@ -169,7 +173,7 @@ with jax.enable_x64(True):
       order=1, modes=("fwd", "rev"), atol=1e-5, rtol=1e-5,
   )
 
-# (c) Eager / jit / jax.export StableHLO round-trip parity
+# (c) Eager / jit / jax.export StableHLO round-trip parity (+ native runtime when present)
 jit_fn = jax.jit(loss_fn)
 blob = jax.export.export(jit_fn)(w, x).serialize()
 chex.assert_trees_all_close(jit_fn(w, x), jax.export.deserialize(blob).call(w, x), atol=1e-6)

@@ -108,6 +108,27 @@ When embedding JAX models directly inside an existing **C++, Rust, or Go** binar
 - **Export Round-Trip Parity (`J-INVARIANT-TESTS`)**: Verify numerical parity (`allclose` / `max_abs_diff`) between eager/jitted JAX, `export.deserialize(...).call(...)`, and native binary outputs before deploying `.pjrt` or StableHLO artifacts (see [jax-engineering-principles.md](../../jax-advisor/references/jax-engineering-principles.md)).
 - **Ecosystem Bindings**: Production C++/Rust PJRT runtimes (e.g., native super-resolution/vision engines) and **`gomlx/gopjrt`** for Go.
 
+### 3.3 Language-Agnostic Python-Free Runtime Hardening & Testability Contract
+
+Regardless of host language (**C++**, **Rust**, **Go**, **Swift/Kotlin**, **C#**, or **WebAssembly/JS**), every standalone Python-free runtime (**Direct PJRT**, **XSE**, **LiteRT / `ML Drift`**, or **IREE**) must enforce five production invariants:
+
+1. **Untrusted Artifact & `.safetensors` Header Hardening (`must`)**:
+   - Bound header JSON byte length before heap allocation (e.g., reject headers exceeding an explicit cap).
+   - Compute expected tensor byte length (`prod(shape) * dtype_bytes`) using **checked 64-bit integer multiplication** to prevent overflow wraparound before validating `0 <= data_offsets[0] <= data_offsets[1] <= payload_bytes`.
+   - Validate pointer alignment before `mmap` / zero-copy `PJRT_Client_BufferFromHostBuffer`, and verify explicit dtype/scale tags (`BF16`, `F16`, `F32`, `F8_E4M3FN`, `F8_E8M0`, `I8`, `I32`).
+2. **Explicit Accelerator Memory & Donated-Buffer Lifecycle (`must`)**:
+   - `XLA_PYTHON_CLIENT_PREALLOCATE=false` applies only to Python `jaxlib`. Native Direct PJRT binaries **must** pass explicit `PJRT_NamedValue` `create_options` (e.g., `preallocate=false` or bounded `memory_fraction` / `allocator`) to `PJRT_Client_Create` so co-located services and `pytest` cross-runtime parity harnesses do not OOM.
+   - Never read or reuse host/device buffers donated to `PJRT_LoadedExecutable_Execute` or before completion `PJRT_Event`s resolve.
+3. **Graph-First Math vs. Plugin-Free Pure-Core Host Helpers (`J-FFI-BOUNDARY`, `J-SINGLE-PATH`)**:
+   - Prefer baking deterministic tensor pre/post-processing (image normalization, letterbox math, RoPE / M-RoPE position IDs, box decoding, `static_padded_nms` / Top-K) directly into the **`jax.export` StableHLO graph** (or **XSE `CompositeProcessor`**) to eliminate cross-language re-implementation drift.
+   - When host-language logic is unavoidable (tokenization, chat templates, image decode, dynamic host NMS, KV-cache ring pointers), isolate it inside a **PJRT-plugin-free pure core library/module** and test it directly against Python reference outputs (`ctest` / `cargo test` / `go test` or FFI bindings).
+4. **Plugin-Free Artifact Validation Mode for CPU CI (`should`, prevents Dead-Input Test Mirages)**:
+   - Parse CLI arguments, sidecar `metadata.json`, and `.safetensors` / StableHLO headers **before** `dlopen`ing GPU/TPU-only PJRT plugins, or expose a `--check-artifacts` / CPU-PJRT validation subcommand.
+   - This allows GPU-less CI runners to pass corrupted `.safetensors` or mismatched metadata directly into the native binary and assert specific parser failure exit codes (rather than falling back to zero-argument CLI `"Usage:"` smoke checks that leave test fixtures unexercised).
+5. **Sidecar Calling-Convention Manifest & 3-Way Numerical Parity (`J-INVARIANT-TESTS`)**:
+   - Ship an explicit sidecar manifest (or `xla-saved-model` `ServingConfig`) locking down input/output tensor ordering, static shape buckets / `symbolic_shape` bounds, memory layout (`NHWC` vs. `NCHW`), quantization scale dtypes, and donated-input indices.
+   - Verify 3-way numerical parity on golden inputs: `jax.jit(fn)` <-> `jax.export.deserialize(blob).call(...)` <-> native runtime (`xla_saved_model_runner`, Direct PJRT binary, `ai_edge_litert` `Interpreter`, or `iree-run-module`).
+
 ---
 
 ## 4. Edge & On-Device Deployment

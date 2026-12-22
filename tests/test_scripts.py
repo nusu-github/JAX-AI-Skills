@@ -962,20 +962,39 @@ class TestAuditJaxProject(unittest.TestCase):
 
     def test_orbax_experimental_v1_and_api_018_019(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            clean_py = Path(tmp) / "clean_orbax.py"
-            clean_py.write_text(
+            canonical_py = Path(tmp) / "canonical_orbax.py"
+            canonical_py.write_text(
+                "from orbax.checkpoint import v1 as ocp\n\n"
+                "def save_and_load(path: str, state, abstract_state):\n"
+                "    ocp.save(path, state)\n"
+                "    return ocp.load(path, abstract_state)\n",
+                encoding="utf-8",
+            )
+            res_canon = run_cli(AUDIT_SCRIPT, str(canonical_py), "--json")
+            self.assertEqual(res_canon.returncode, 0, res_canon.stderr)
+            canon_data = json.loads(res_canon.stdout)
+            self.assertEqual(canon_data["findings"], [])
+            self.assertIn("orbax", canon_data["modern_signals"])
+            self.assertIn("orbax.checkpoint.v1", canon_data["modern_signals"])
+
+            exp_py = Path(tmp) / "exp_orbax.py"
+            exp_py.write_text(
                 "import orbax.checkpoint.experimental.v1 as ocp\n\n"
                 "def save_and_load(path: str, state, abstract_state):\n"
                 "    ocp.save(path, state)\n"
                 "    return ocp.load(path, abstract_state)\n",
                 encoding="utf-8",
             )
-            res_clean = run_cli(AUDIT_SCRIPT, str(clean_py), "--json")
-            self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
-            clean_data = json.loads(res_clean.stdout)
-            self.assertEqual(clean_data["findings"], [])
-            self.assertIn("orbax", clean_data["modern_signals"])
-            self.assertIn("orbax.checkpoint.v1", clean_data["modern_signals"])
+            res_exp = run_cli(AUDIT_SCRIPT, str(exp_py), "--json")
+            self.assertEqual(res_exp.returncode, 0, res_exp.stderr)
+            exp_data = json.loads(res_exp.stdout)
+            self.assertIn("orbax", exp_data["modern_signals"])
+            self.assertIn("orbax.checkpoint.v1", exp_data["modern_signals"])
+            self.assertEqual(
+                [(f["rule_id"], f["line"], f["severity"]) for f in exp_data["findings"]],
+                [("API-020", 1, "info")],
+                exp_data["findings"],
+            )
 
             legacy_py = Path(tmp) / "legacy_orbax.py"
             legacy_py.write_text(
@@ -994,12 +1013,16 @@ class TestAuditJaxProject(unittest.TestCase):
             leg_data = json.loads(res_leg.stdout)
             api_018 = [f for f in leg_data["findings"] if f["rule_id"] == "API-018"]
             api_019 = [f for f in leg_data["findings"] if f["rule_id"] == "API-019"]
+            api_020 = [f for f in leg_data["findings"] if f["rule_id"] == "API-020"]
             self.assertEqual([f["line"] for f in api_018], [6, 7], leg_data["findings"])
             self.assertEqual([f["line"] for f in api_019], [8], leg_data["findings"])
+            self.assertEqual([f["line"] for f in api_020], [2], leg_data["findings"])
             self.assertTrue(all(f["severity"] == "warning" for f in api_018))
             self.assertTrue(all(f["severity"] == "info" for f in api_019))
+            self.assertTrue(all(f["severity"] == "info" for f in api_020))
             self.assertIn("ocp.save", api_018[0]["recommendation"])
             self.assertIn("orbax.checkpoint.v1", api_019[0]["recommendation"])
+            self.assertIn("from orbax.checkpoint import v1 as ocp", api_020[0]["recommendation"])
 
     def test_field_trial_idioms_001_005_006_007(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1114,6 +1137,149 @@ class TestAuditJaxProject(unittest.TestCase):
                 f["rule_id"] for f in json.loads(res_configured.stdout)["findings"]
             }
             self.assertNotIn("IDIOM-007", configured_rules)
+
+    def test_v152_wedetect_field_trial_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src" / "wedetect_jax" / "eval").mkdir(parents=True)
+            (repo / "cpp_pjrt").mkdir(parents=True)
+            (repo / "go_runner").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+
+            # 1. Below-floor dependencies (DEPS-005) + partial beartype dependency
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "wedetect-like"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.1",\n'
+                '  "orbax-checkpoint>=0.11.40",\n'
+                '  "grain>=0.2.18",\n'
+                '  "beartype>=0.20",\n'
+                '  "ai-edge-litert>=2.3.0",\n'
+                '  "optax",\n'
+                '  "flax ; python_version >= \'3.12\'",\n'
+                '  "jaxtyping>=0.3.11",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+
+            # 2. Native runtime manifests (zero findings, populate modern_signals)
+            (repo / "cpp_pjrt" / "CMakeLists.txt").write_text(
+                "add_executable(runner runner.cpp)\n"
+                "target_compile_definitions(runner PRIVATE HAS_PJRT=pjrt_c_api)\n",
+                encoding="utf-8",
+            )
+            (repo / "go_runner" / "go.mod").write_text(
+                "module example.com/runner\n"
+                "require github.com/gomlx/gopjrt v0.8.0\n",
+                encoding="utf-8",
+            )
+            (repo / "Cargo.toml").write_text(
+                "[package]\nname = 'edge-vm'\n[dependencies]\niree-runtime = '3.1'\n",
+                encoding="utf-8",
+            )
+
+            # 3. Decorated module vs unchecked module + # noqa: F821 (IDIOM-007 & IDIOM-008)
+            (repo / "src" / "wedetect_jax" / "postprocess.py").write_text(
+                "import jax\n"
+                "from beartype import beartype\n"
+                "from jaxtyping import Array, Float, jaxtyped\n\n"
+                "@jax.jit\n"
+                "@jaxtyped(typechecker=beartype)\n"
+                "def match_boxes(scores: Float[Array, ' max_dets']) -> Float[Array, ' max_dets']:\n"
+                "    return scores\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "wedetect_jax" / "types.py").write_text(
+                "from jaxtyping import Array, Bool, Float\n\n"
+                "Scores1D = Float[Array, 'max_dets']  # noqa: F821\n"
+                "CleanMask = Bool[Array, ' r_pad']\n"
+                "Other = object()  # noqa: F821\n",
+                encoding="utf-8",
+            )
+            # 4. Sibling module with lingering __future__.annotations (IDIOM-004)
+            (repo / "src" / "wedetect_jax" / "eval" / "coco_eval.py").write_text(
+                "from __future__ import annotations\n"
+                "import jax.numpy as jnp\n\n"
+                "def summarize(x):\n"
+                "    return jnp.mean(x)\n",
+                encoding="utf-8",
+            )
+            # 5. Sharding test without tests/conftest.py jax_num_cpu_devices (IDIOM-009)
+            (repo / "tests" / "test_invariants.py").write_text(
+                "import jax\n"
+                "from jax.sharding import AxisType, NamedSharding, PartitionSpec as P\n\n"
+                "def test_spmd_step():\n"
+                "    mesh = jax.make_mesh((1,), ('dp',), axis_types=(AxisType.Explicit,))\n"
+                "    with jax.set_mesh(mesh):\n"
+                "        _ = NamedSharding(mesh, P('dp'))\n",
+                encoding="utf-8",
+            )
+
+            res = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            for sig in ("pjrt_c_api", "iree", "litert"):
+                self.assertIn(sig, data["modern_signals"])
+
+            by_key = {(f["rule_id"], f["file"], f["line"]): f for f in data["findings"]}
+            expected = {
+                ("DEPS-005", "pyproject.toml", 5): "info",   # jax>=0.12.1
+                ("DEPS-005", "pyproject.toml", 6): "info",   # orbax-checkpoint>=0.11.40
+                ("DEPS-005", "pyproject.toml", 7): "info",   # grain>=0.2.18
+                ("DEPS-005", "pyproject.toml", 8): "info",   # beartype>=0.20
+                ("DEPS-005", "pyproject.toml", 9): "info",   # ai-edge-litert>=2.3.0
+                ("IDIOM-004", "src/wedetect_jax/eval/coco_eval.py", 1): "info",
+                ("IDIOM-007", "src/wedetect_jax/types.py", 1): "info",
+                ("IDIOM-008", "src/wedetect_jax/types.py", 3): "info",
+                ("IDIOM-009", "tests/test_invariants.py", 5): "info",
+            }
+            self.assertEqual(set(by_key.keys()), set(expected.keys()), data["findings"])
+            for key, sev in expected.items():
+                self.assertEqual(by_key[key]["severity"], sev)
+
+            # Remediation pass: upgrade floors, wire --jaxtyping-packages, drop __future__,
+            # use leading-space 1D shape, and add tests/conftest.py jax_num_cpu_devices
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "wedetect-like"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "orbax-checkpoint>=0.12.13",\n'
+                '  "grain>=0.2.19",\n'
+                '  "beartype>=0.23",\n'
+                '  "ai-edge-litert>=2.5.0",\n'
+                '  "jaxtyping>=0.3.11",\n'
+                "]\n\n"
+                "[tool.pytest.ini_options]\n"
+                'addopts = "--jaxtyping-packages=wedetect_jax,beartype.beartype"\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "wedetect_jax" / "types.py").write_text(
+                "from jaxtyping import Array, Bool, Float\n\n"
+                "Scores1D = Float[Array, ' max_dets']\n"
+                "CleanMask = Bool[Array, ' r_pad']\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "wedetect_jax" / "eval" / "coco_eval.py").write_text(
+                "import jax.numpy as jnp\n\n"
+                "def summarize(x):\n"
+                "    return jnp.mean(x)\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "conftest.py").write_text(
+                "import jax\n\n"
+                'jax.config.update("jax_num_cpu_devices", 4)\n',
+                encoding="utf-8",
+            )
+
+            res_clean = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
+            clean_data = json.loads(res_clean.stdout)
+            self.assertEqual(clean_data["findings"], [], clean_data["findings"])
 
 
 def _make_mock_http_response(
