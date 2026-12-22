@@ -193,6 +193,9 @@ offload_to_host = jax.jit(lambda x: x, out_shardings=s_host)
 opt_state_host = offload_to_host(opt_state_dev)  # Device -> pinned host RAM
 ```
 
+- Also use `jax.Array.copy_to_host_async()` or top-level `jax.copy_to_host_async(pytree)` to overlap batched device-to-host copies with compute.
+- In `0.12.2+`, cap closed-over constants in lowered code with `jax_allowed_constants_max_bytes` (or set `jax_embedded_constants_max_bytes=-1` to embed all closed-over constants, replacing removed `jax_use_simplified_jaxpr_constants`).
+
 ### Per-Function XLA Compiler Control (`compiler_options` & `CompilerEffortLevel`)
 
 Instead of mutating process-wide `XLA_FLAGS`, tune XLA effort levels or debug options on individual top-level `@jax.jit` functions (unknown flags fail immediately at compile time; nested `jit` or `grad` calls compose cleanly in `0.12.2+`):
@@ -207,10 +210,11 @@ fast_step = jax.jit(
 )
 ```
 
-### Device-Local Layouts & Multi-Controller Safety (`live_devices`, `thread_guard`)
+### Device-Local Layouts, Compilation Cache & Thread Safety (`live_devices`, `thread_guard`)
 
 - **Device-Local Layouts (`jax.experimental.layout`)**: Use `Format(Layout.AUTO)` during `.trace(...).lower().compile()` to inspect `exe.input_formats` and eliminate HBM transpose overhead across compiled boundaries.
-- **Multi-Controller Safety**: In multi-process GPU jobs (on TPU, prefer Cloud Pathways), inspect `jax.live_devices()` for experimental fault-tolerant mesh rebuilding and wrap worker threads with `with jax.thread_guard():` to catch concurrent multi-thread device access races.
+- **Compilation Cache (`JAX_COMPILATION_CACHE_DIR`)**: Persistent XLA cache (`JAX_ENABLE_COMPILATION_CACHE=yes`); JAX `0.12.2` fixed multi-process CPU cache keys and Python 3.14 `compression.zstd` handling.
+- **Multi-Controller & Free-Threaded Safety (`3.14t`)**: In multi-process GPU jobs (on TPU, prefer Cloud Pathways), inspect `jax.live_devices()` for experimental fault-tolerant mesh rebuilding and wrap worker threads with `with jax.thread_guard():` to catch concurrent multi-thread device enqueue races. JAX `0.12.2` also fixed free-threaded race conditions in `jaxlib` caches for Python `3.14t` builds.
 
 ---
 
@@ -228,11 +232,11 @@ jax.set_mesh(ironwood_mesh)
 # Shard MoE/attention activations along ("fsdp", "cp", "tp") and expert weights along ("ep", "fsdp", "tp")
 ```
 
-### 6.2 Single-CPU Sharding Unit Tests (`jax_num_cpu_devices`) & `lax.fori_loop`
+### 6.2 Virtual Multi-CPU Sharding Unit Tests (`jax_num_cpu_devices`) & `lax.fori_loop`
 
-Before reserving expensive TPU slices, follow **Lightricks** production video-diffusion practices (and `jax-testing-debugging`) to catch sharding bugs and trim XLA compile/HBM cost:
-1. **Unit-Test Sharding on a Single Cheap CPU**: Set `jax.config.update("jax_num_cpu_devices", 8)` (or `JAX_NUM_CPU_DEVICES=8`) in `tests/conftest.py` before `jax.devices()` initializes the backend, and assert `NamedSharding` / `jax.typeof(...)` shapes under `jax.eval_shape`.
-2. **Collapse Repeated Blocks with `lax.fori_loop`**: Instead of unrolling N identical DiT/transformer layers in Python (which explodes XLA HLO size, compile times, and HBM buffers), stack layer parameters along axis `0` and execute with `jax.lax.fori_loop`. Benchmark final MFU against **MaxText** and Roofline bounds from **`jax-ml/scaling-book`**.
+Before reserving expensive TPU slices, catch sharding bugs and trim XLA compile/HBM cost on a CPU host:
+1. **Unit-Test Sharding via Virtual Multi-CPU Devices**: Set `jax.config.update("jax_num_cpu_devices", 8)` (or `JAX_NUM_CPU_DEVICES=8`) in `tests/conftest.py` before `jax.devices()` initializes the backend, and assert `NamedSharding` / `jax.typeof(...)` shapes under `jax.eval_shape`. Keep non-shape/non-branch scalar `float` hyperparameters traced rather than in `static_argnames` (`IDIOM-010`: static marking is only for `float`s controlling static output shape or Python branching).
+2. **Collapse Repeated Blocks with `lax.fori_loop` & Avoid Deprecated `0.12.2` Patterns**: Stack repeated transformer/DiT layer parameters along axis `0` and execute with `jax.lax.fori_loop`. Prefer `jnp.tensordot(..., axes=(-1, -2))` / `jnp.matmul` over deprecated high-dim `jnp.dot` (`a.ndim >= 2 and b.ndim > 2`), `jnp.linalg.qr(..., mode="reduced")` over `mode="full"`, and note `jax.experimental.pallas.ops` remains under `jax.experimental.pallas` (`jax.pallas.ops` does not exist). Benchmark final MFU against **MaxText** and Roofline bounds from **`jax-ml/scaling-book`**.
 
 ```python
 # Run in tests/conftest.py BEFORE calling jax.devices():
@@ -256,7 +260,7 @@ def scanned_blocks(x, stacked_w):
 
 ### 6.3 Batch-Size-1 Ulysses Context Parallelism (Real-Time Video & World Models)
 
-For continuous `batch=1` streaming generation (e.g., interactive 18 fps world models / video synthesis on 1 TPU slice), **Ulysses Context Parallelism** outperforms both Tensor Parallelism and Ring Attention:
+For continuous `batch=1` streaming generation (e.g., interactive real-time world models / video synthesis on 1 TPU slice), **Ulysses Context Parallelism** outperforms both Tensor Parallelism and Ring Attention:
 
 | Strategy at `batch=1` | Communication Pattern | Why It Wins or Loses at Real-Time `batch=1` |
 | :--- | :--- | :--- |

@@ -6,18 +6,19 @@ Deep implementation guide for the late-2026 core JAX training stack (JAX `0.12.2
 
 ## 1. Packaging: Explicit Pinning Over `jax-ai-stack`
 
-The `jax-ai-stack` metapackage on PyPI is frozen at **`2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`). Always declare explicit version floors instead (`jax[cuda13]` is the recommended default extra for NVIDIA Ampere+ GPUs; `scipy` is no longer a required JAX runtime dependency as of `0.12.2`):
+The `jax-ai-stack` metapackage on PyPI is frozen at **`2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`). Always declare explicit version floors instead (`jax[cuda13]` is the recommended default extra for NVIDIA Ampere+ GPUs; `jax>=0.12.2` requires `ml_dtypes>=0.7.0` and fixes TPU `eigh` (>256 rows) silent wrong eigenvalues/hangs; `scipy` is no longer a required JAX runtime dependency — `jax.scipy` runs without it, while direct `import scipy` or `jax.experimental.sparse.linalg` must still declare `scipy` explicitly):
 
 ```toml
 # pyproject.toml (Python >=3.12; CUDA 13.x Ampere+ GPU or Cloud TPU extras)
 [project]
 requires-python = ">=3.12"
 dependencies = [
-  "jax[cuda13]>=0.12.2",       # or jax[tpu]>=0.12.2
+  "jax[cuda13]>=0.12.2",       # or jax[tpu]>=0.12.2; requires ml_dtypes>=0.7.0
   "flax>=0.12.12",
   "optax>=0.2.9",
   "orbax-checkpoint>=0.12.13",
   "grain>=0.2.19",
+  # "scipy>=1.14",             # only needed if importing scipy or jax.experimental.sparse.linalg
 ]
 ```
 
@@ -139,7 +140,7 @@ Optax (`0.2.9`) absorbed L-BFGS, projections, and optimization primitives from r
 
 ## 5. Orbax v1 (`orbax-checkpoint 0.12.13+`, `arXiv:2605.23066`)
 
-Use the concise **`orbax.checkpoint.v1`** API (`from orbax.checkpoint import v1 as ocp`, re-exporting `orbax.checkpoint.experimental.v1`) backed by **TensorStore + OCDBT / Zarr v3** (up to **3.5x faster save** and **2x faster load** than PyTorch DCP):
+Use the concise **`orbax.checkpoint.v1`** API (`from orbax.checkpoint import v1 as ocp`, re-exporting `orbax.checkpoint.experimental.v1`) backed by **TensorStore + OCDBT / Zarr v3**:
 
 - **Singular checkpoints (`ocp.save` / `ocp.load`)**: Use **`ocp.save(path, state)`** and **`ocp.load(path, abstract_state)`** (plus `save_async` / `load_async`, `save_checkpointables` / `load_checkpointables`, and `ocp.metadata`). Note that `save_pytree*`, `load_pytree*`, and `pytree_metadata` are **deprecated** in `orbax-checkpoint 0.12.13+`.
 - **Sequence-of-steps & Pathways snapshots (`0.12.13+`)**: `ocp.training.Checkpointer(directory)` defaults to `save_decision_policy=ContinuousCheckpointingPolicy()` for zero-idle async background saves, retention/GC, multi-tier / emergency checkpointing, `CompressionPreset` profiles, slice-0-down Pathways colocated save resilience, and `ocp.training.pathways.Snapshotter` for fast host-memory snapshots.

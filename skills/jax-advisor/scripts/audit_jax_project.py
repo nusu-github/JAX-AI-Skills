@@ -74,7 +74,9 @@ RULE_RECOMMENDATIONS = {
         "Package is deprecated/EOL in 2026. Replace pytype -> pyrefly (default), "
         "pyright/basedpyright, or ty; jaxopt -> optax or optimistix; jetstream -> "
         "vllm-jax, sglang-jax, or llm-d 1.1; trax/objax/elegy -> flax.nnx, equinox, "
-        "or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx."
+        "or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx; "
+        "tpu-raiden-jax/tpu-raiden-torch (retired unmanaged PyPI names) -> "
+        "tpu-sync-jax/tpu-sync-torch; ai-edge-torch -> litert-torch (or ai-edge-litert)."
     ),
     "DEPS-003": (
         "dm-haiku / haiku is in maintenance mode. Use Flax NNX (flax.nnx) or "
@@ -87,9 +89,15 @@ RULE_RECOMMENDATIONS = {
     ),
     "DEPS-005": (
         "Explicit version constraint is below the recommended late-2026 JAX AI Stack "
-        "floor. Upgrade minimum version pins where compatible (jax>=0.12.2, "
-        "flax>=0.12.12, optax>=0.2.9, orbax-checkpoint>=0.12.13, grain>=0.2.19, "
-        "qwix>=0.1.10, beartype>=0.23, ai-edge-litert>=2.5.0)."
+        "floor. Upgrade minimum version pins where compatible (jax>=0.12.2 fixing TPU "
+        "eigh >256 rows silent wrong eigenvalues/hangs, jaxlib>=0.12.2, flax>=0.12.12, "
+        "optax>=0.2.9, orbax-checkpoint>=0.12.13, grain>=0.2.19, qwix>=0.1.10, "
+        "beartype>=0.23, ai-edge-litert>=2.5.0, ml-dtypes>=0.7.0)."
+    ),
+    "DEPS-006": (
+        "scipy is no longer a required runtime dependency of jax/jaxlib in JAX 0.12.2+. "
+        "Code importing scipy or jax.experimental.sparse.linalg must declare scipy "
+        "explicitly in project dependencies."
     ),
     "API-001": (
         "Hugging Face transformers v5 (Dec 2025) removed all Flax* classes. "
@@ -181,6 +189,15 @@ RULE_RECOMMENDATIONS = {
         "orbax.checkpoint.v1 path in orbax-checkpoint 0.12.13+. Prefer "
         "`from orbax.checkpoint import v1 as ocp`."
     ),
+    "API-021": (
+        "jnp.linalg.qr(..., mode='full') is deprecated in JAX 0.12.2 (following NumPy 2.6). "
+        "Use mode='reduced' (the default) instead."
+    ),
+    "API-022": (
+        "High-dimensional jnp.dot(a, b) with a.ndim >= 2 and b.ndim > 2 is deprecated in "
+        "JAX 0.12.2 (following NumPy 2.6). Use jnp.tensordot(a, b, axes=(-1, -2)) or "
+        "jnp.matmul(a, b) instead."
+    ),
     "IDIOM-001": (
         "Host sync, numpy.asarray/array conversion, or print() directly inside a "
         "@jit-decorated function stalls async device dispatch, breaks tracing, or executes "
@@ -241,7 +258,8 @@ RULE_RECOMMENDATIONS = {
         "Float-typed or float-default parameter included in @jit static_argnames / "
         "static_argnums forces XLA recompilation on every distinct float value "
         "(J-JAX-SHAPED). Keep only shape- or branch-determining arguments (int, bool, "
-        "str, Callable) static and pass float thresholds/weights as traced scalars."
+        "str, Callable, or shape/branch-controlling floats) static and pass other float "
+        "thresholds/weights as traced scalars."
     ),
     "IDIOM-011": (
         "Grain `MapDataset.batch(...).to_iter_dataset(...)` batches before iterator "
@@ -268,6 +286,9 @@ EOL_PACKAGES = frozenset(
         "t5x",
         "paxml",
         "praxis",
+        "tpu-raiden-jax",
+        "tpu-raiden-torch",
+        "ai-edge-torch",
     }
 )
 HAIKU_PACKAGES = frozenset({"dm-haiku", "haiku"})
@@ -291,6 +312,7 @@ MODERN_DEPENDENCY_PACKAGES = {
     "jaxtyping": "jaxtyping",
     "beartype": "beartype",
     "pyrefly": "pyrefly",
+    "pyrefly-shape-extensions": "pyrefly",
     "ruff": "ruff",
     "ty": "ty",
     "chex": "chex",
@@ -317,6 +339,7 @@ RECOMMENDED_VERSION_FLOORS: dict[str, tuple[int, ...]] = {
     "qwix": (0, 1, 10),
     "beartype": (0, 23, 0),
     "ai-edge-litert": (2, 5, 0),
+    "ml-dtypes": (0, 7, 0),
 }
 
 SHARDING_TEST_SYMBOLS = frozenset(
@@ -363,6 +386,9 @@ class _ProjectTypingTracker:
     sharding_test_anchor: tuple[str, int, str] | None = None
     has_virtual_cpu_config: bool = False
     ruff_config_info: tuple[str, int, set[str], set[str], bool] | None = None
+    declares_modern_jax: bool = False
+    declares_scipy: bool = False
+    scipy_usage_anchors: list[tuple[str, int, str]] = field(default_factory=list)
 
     def record_jaxtyping(self, rel_file: str, line_no: int, match: str) -> None:
         if self.jaxtyping_anchor is None:
@@ -495,6 +521,56 @@ def _is_version_spec_below_floor(raw_spec: str, floor: tuple[int, ...]) -> bool:
     return False
 
 
+def _has_jax_cap_below_0122(raw_spec: str) -> bool:
+    """Return True if a PEP 440 jax/jaxlib spec caps the version below 0.12.2."""
+    cleaned = raw_spec.split("#", 1)[0].strip()
+    if not cleaned or cleaned.startswith(("-", "--")):
+        return False
+    without_marker = cleaned.split(";", 1)[0].strip()
+    if " @ " in without_marker or "://" in without_marker:
+        return False
+    rest = re.sub(
+        r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?\s*",
+        "",
+        without_marker,
+        count=1,
+    ).strip("() ")
+    if not rest:
+        return False
+
+    target = (0, 12, 2)
+    for clause in rest.split(","):
+        token = clause.strip()
+        m = re.match(r"^(~=|==|>=|<=|<|>|!=)\s*v?(\d+(?:\.\d+)*(?:\.\*)?)", token)
+        if not m:
+            continue
+        op, ver_str = m.group(1), m.group(2)
+        wildcard = ver_str.endswith(".*")
+        nums = [int(seg) for seg in ver_str.split(".") if seg.isdigit()]
+        if not nums:
+            continue
+        width = max(len(nums), len(target))
+        target_padded = _pad_version_tuple(list(target), width, fill=0)
+        ver_padded = _pad_version_tuple(
+            nums, width, fill=(999999 if wildcard else 0)
+        )
+        if op == "~=":
+            prefix = nums[:-1] if len(nums) >= 2 else nums
+            upper_width = max(len(prefix), len(target))
+            upper_padded = _pad_version_tuple(prefix, upper_width, fill=999999)
+            target_upper_padded = _pad_version_tuple(
+                list(target), upper_width, fill=0
+            )
+            if upper_padded < target_upper_padded:
+                return True
+            continue
+        if op in {"==", "<="} and ver_padded < target_padded:
+            return True
+        if op == "<" and _pad_version_tuple(nums, width, fill=0) <= target_padded:
+            return True
+    return False
+
+
 def check_dependency_spec(
     raw_spec: str,
     rel_file: str,
@@ -512,6 +588,10 @@ def check_dependency_spec(
             typing_tracker.record_jaxtyping(rel_file, line_no, raw_spec.strip())
         elif pkg in {"beartype", "typeguard"}:
             typing_tracker.has_partial_activation = True
+        if pkg in {"jax", "jaxlib"} and not _has_jax_cap_below_0122(raw_spec):
+            typing_tracker.declares_modern_jax = True
+        elif pkg == "scipy":
+            typing_tracker.declares_scipy = True
     if pkg == "jax-ai-stack":
         findings.append(
             Finding(
@@ -1080,8 +1160,9 @@ def _check_canonical_symbol(
                 recommendation=RULE_RECOMMENDATIONS["API-012"],
             )
         )
-    elif symbol == "jax.experimental.pallas" or symbol.startswith(
-        "jax.experimental.pallas."
+    elif (symbol == "jax.experimental.pallas" or symbol.startswith("jax.experimental.pallas.")) and not (
+        symbol == "jax.experimental.pallas.ops"
+        or symbol.startswith("jax.experimental.pallas.ops.")
     ):
         findings.append(
             Finding(
@@ -1580,7 +1661,7 @@ def _check_jit_idioms(
                 findings.append(
                     Finding(
                         rule_id="IDIOM-003",
-                        severity="info",
+                        severity="warning",
                         file=rel_file,
                         line=jt_dec.lineno,
                         match=match_text,
@@ -1718,7 +1799,7 @@ def _check_jit_idioms(
                 findings.append(
                     Finding(
                         rule_id="IDIOM-001",
-                        severity="warning",
+                        severity="error",
                         file=rel_file,
                         line=inner.lineno,
                         match=call_src or "host sync/print inside @jit",
@@ -1735,7 +1816,7 @@ def _check_jit_idioms(
                 findings.append(
                     Finding(
                         rule_id="IDIOM-002",
-                        severity="warning",
+                        severity="error",
                         file=rel_file,
                         line=inner.lineno,
                         match=call_src or resolved_call,
@@ -2266,6 +2347,7 @@ def audit_python_file(
     uses_file_jaxtyped = False
     uses_package_import_hook = False
     uses_static_jaxtyping = False
+    uses_invalid_static_jaxtyping = False
     imports_typechecker = False
     runtime_jaxtyping_import: tuple[int, str] | None = None
 
@@ -2282,14 +2364,24 @@ def audit_python_file(
                 else:
                     aliases[top] = top
                 if top == "jaxtyping" and not in_type_checking:
-                    if typing_tracker is not None:
-                        typing_tracker.record_jaxtyping(rel_file, node.lineno, raw_stmt)
                     if runtime_jaxtyping_import is None:
                         runtime_jaxtyping_import = (node.lineno, raw_stmt)
                 elif top in {"beartype", "typeguard"}:
                     imports_typechecker = True
-                elif top == "pyrefly_extensions":
+                elif top in {"shape_extensions", "pyrefly_extensions"}:
                     uses_static_jaxtyping = True
+                if (
+                    typing_tracker is not None
+                    and not in_type_checking
+                    and (
+                        top == "scipy"
+                        or alias.name == "jax.experimental.sparse.linalg"
+                        or alias.name.startswith("jax.experimental.sparse.linalg.")
+                    )
+                ):
+                    typing_tracker.scipy_usage_anchors.append(
+                        (rel_file, node.lineno, raw_stmt)
+                    )
                 if alias.name == "orbax.checkpoint.experimental.v1" or (
                     alias.name.startswith("orbax.checkpoint.experimental.v1.")
                 ):
@@ -2321,15 +2413,40 @@ def audit_python_file(
                 continue
             top = mod.split(".", 1)[0]
             raw_from = f"from {mod} import ..."
-            if top == "jaxtyping" and not in_type_checking:
-                if typing_tracker is not None:
-                    typing_tracker.record_jaxtyping(rel_file, node.lineno, raw_from)
+            non_star_names = [a.name for a in node.names if a.name != "*"]
+            is_only_invalid_static_jaxtyping = (
+                mod == "jaxtyping"
+                and bool(non_star_names)
+                and all(name == "static_jaxtyping" for name in non_star_names)
+            )
+            if (
+                top == "jaxtyping"
+                and not in_type_checking
+                and not is_only_invalid_static_jaxtyping
+            ):
                 if runtime_jaxtyping_import is None:
                     runtime_jaxtyping_import = (node.lineno, raw_from)
             elif top in {"beartype", "typeguard"}:
                 imports_typechecker = True
-            elif top == "pyrefly_extensions":
+            elif top in {"shape_extensions", "pyrefly_extensions"}:
                 uses_static_jaxtyping = True
+
+            if (
+                typing_tracker is not None
+                and not in_type_checking
+                and (
+                    top == "scipy"
+                    or mod == "jax.experimental.sparse.linalg"
+                    or mod.startswith("jax.experimental.sparse.linalg.")
+                    or (
+                        mod == "jax.experimental.sparse"
+                        and "linalg" in non_star_names
+                    )
+                )
+            ):
+                typing_tracker.scipy_usage_anchors.append(
+                    (rel_file, node.lineno, raw_from)
+                )
 
             if mod == "orbax.checkpoint.experimental.v1" or mod.startswith(
                 "orbax.checkpoint.experimental.v1."
@@ -2361,12 +2478,16 @@ def audit_python_file(
             _check_import_pkg_deprecations(
                 top, raw_from, rel_file, node.lineno, findings
             )
-            non_star_names = [a.name for a in node.names if a.name != "*"]
             skip_parent_pallas_check = (
                 mod in {"jax.experimental.pallas", "jax.pallas"}
                 and bool(non_star_names)
                 and all(
-                    name == "triton" or name.startswith("triton.")
+                    name == "triton"
+                    or name.startswith("triton.")
+                    or (
+                        mod == "jax.experimental.pallas"
+                        and (name == "ops" or name.startswith("ops."))
+                    )
                     for name in non_star_names
                 )
             )
@@ -2389,8 +2510,27 @@ def audit_python_file(
                     uses_file_jaxtyped = True
                 elif full == "jaxtyping.install_import_hook":
                     uses_package_import_hook = True
-                if alias.name == "static_jaxtyping":
+                elif full in {
+                    "shape_extensions.static_jaxtyping",
+                    "pyrefly_extensions.static_jaxtyping",
+                }:
                     uses_static_jaxtyping = True
+                elif full == "jaxtyping.static_jaxtyping":
+                    uses_invalid_static_jaxtyping = True
+                    findings.append(
+                        Finding(
+                            rule_id="IDIOM-007",
+                            severity="warning",
+                            file=rel_file,
+                            line=node.lineno,
+                            match=f"from {mod} import {alias.name}",
+                            recommendation=(
+                                "static_jaxtyping is not exported by jaxtyping; "
+                                "install pyrefly-shape-extensions and import from "
+                                "shape_extensions."
+                            ),
+                        )
+                    )
                 raw_stmt = f"from {mod} import {alias.name}"
                 _check_canonical_symbol(
                     full, raw_stmt, rel_file, node.lineno, findings, modern_signals
@@ -2412,8 +2552,47 @@ def audit_python_file(
                 uses_file_jaxtyped = True
             elif resolved == "jaxtyping.install_import_hook":
                 uses_package_import_hook = True
-            if node.attr == "static_jaxtyping":
+            elif resolved in {
+                "shape_extensions.static_jaxtyping",
+                "pyrefly_extensions.static_jaxtyping",
+            }:
                 uses_static_jaxtyping = True
+            elif (
+                resolved == "jaxtyping.static_jaxtyping"
+                and id(node) not in resolved_attr_children
+            ):
+                uses_invalid_static_jaxtyping = True
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-007",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=ast.unparse(node) if hasattr(ast, "unparse") else resolved,
+                        recommendation=(
+                            "static_jaxtyping is not exported by jaxtyping; "
+                            "install pyrefly-shape-extensions and import from "
+                            "shape_extensions."
+                        ),
+                    )
+                )
+            if (
+                typing_tracker is not None
+                and id(node) not in tc_ids
+                and id(node) not in resolved_attr_children
+                and resolved
+                and (
+                    resolved == "jax.experimental.sparse.linalg"
+                    or resolved.startswith("jax.experimental.sparse.linalg.")
+                )
+            ):
+                typing_tracker.scipy_usage_anchors.append(
+                    (
+                        rel_file,
+                        node.lineno,
+                        ast.unparse(node) if hasattr(ast, "unparse") else resolved,
+                    )
+                )
             if (
                 node.attr == "v1"
                 and resolved == "orbax.checkpoint.experimental.v1"
@@ -2490,8 +2669,24 @@ def audit_python_file(
                 uses_file_jaxtyped = True
             elif node.id == "install_import_hook":
                 uses_package_import_hook = True
-            if node.id == "static_jaxtyping":
+            elif node.id in aliases and aliases[node.id] in {
+                "shape_extensions.static_jaxtyping",
+                "pyrefly_extensions.static_jaxtyping",
+            }:
                 uses_static_jaxtyping = True
+            if (
+                typing_tracker is not None
+                and id(node) not in tc_ids
+                and id(node) not in resolved_attr_children
+                and node.id in aliases
+                and (
+                    aliases[node.id] == "jax.experimental.sparse.linalg"
+                    or aliases[node.id].startswith("jax.experimental.sparse.linalg.")
+                )
+            ):
+                typing_tracker.scipy_usage_anchors.append(
+                    (rel_file, node.lineno, node.id)
+                )
             if (
                 typing_tracker is not None
                 and is_test_file
@@ -2602,6 +2797,11 @@ def audit_python_file(
         uses_file_jaxtyped or uses_package_import_hook or uses_static_jaxtyping
     )
     if typing_tracker is not None:
+        if (
+            runtime_jaxtyping_import is not None
+            and not uses_invalid_static_jaxtyping
+        ):
+            typing_tracker.record_jaxtyping(rel_file, *runtime_jaxtyping_import)
         if uses_package_import_hook or uses_static_jaxtyping:
             typing_tracker.has_package_wide_hook = True
         if uses_file_jaxtyped or imports_typechecker:
@@ -2610,6 +2810,7 @@ def audit_python_file(
             runtime_jaxtyping_import is not None
             and not is_test_file
             and not file_has_jaxtyping_check
+            and not uses_invalid_static_jaxtyping
         ):
             jt_ln, jt_stmt = runtime_jaxtyping_import
             typing_tracker.unchecked_jaxtyping_files.append((rel_file, jt_ln, jt_stmt))
@@ -2700,6 +2901,7 @@ def audit_python_file(
         tree, aliases, known_jit_funcs or set(), rel_file, findings
     )
     _check_grain_batch_order(tree, aliases, rel_file, findings)
+    _check_jax_0122_api_deprecations(tree, aliases, rel_file, findings)
 
 
 def _check_grain_batch_order(
@@ -2740,6 +2942,365 @@ def _check_grain_batch_order(
                     recommendation=RULE_RECOMMENDATIONS["IDIOM-011"],
                 )
             )
+
+
+def _jaxtyping_annotation_rank(
+    ann: ast.AST | None, aliases: dict[str, str]
+) -> int | None:
+    """Return static rank from a jaxtyping subscript annotation, or None if unknown."""
+    if not isinstance(ann, ast.Subscript):
+        return None
+    resolved = _resolve_attr_chain(ann.value, aliases)
+    if not (resolved and resolved.startswith("jaxtyping.")):
+        return None
+    if not isinstance(ann.slice, ast.Tuple) or len(ann.slice.elts) < 2:
+        return None
+    shape_node = ann.slice.elts[1]
+    if isinstance(shape_node, ast.Constant) and isinstance(shape_node.value, str):
+        tokens = [
+            tok
+            for tok in shape_node.value.strip().split()
+            if not (tok.startswith("*") or "..." in tok)
+        ]
+        return len(tokens)
+    return None
+
+
+def _rank_from_shape_expr(node: ast.AST | None) -> int | None:
+    """Return static rank from a literal shape tuple/list or scalar int."""
+    if node is None:
+        return None
+    if isinstance(node, (ast.Tuple, ast.List)):
+        if any(isinstance(elt, ast.Starred) for elt in node.elts):
+            return None
+        return len(node.elts)
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    ):
+        return 1
+    return None
+
+
+def _infer_expr_rank(
+    expr: ast.AST | None,
+    var_ranks: dict[str, int | None],
+    aliases: dict[str, str],
+) -> int | None:
+    """Conservatively infer static array rank for an expression."""
+    if expr is None:
+        return None
+    if isinstance(expr, ast.Name):
+        return var_ranks.get(expr.id)
+    if isinstance(expr, ast.Call):
+        resolved = _resolve_attr_chain(expr.func, aliases)
+        if resolved in {
+            "jax.numpy.zeros",
+            "jax.numpy.ones",
+            "jax.numpy.empty",
+            "jax.numpy.full",
+            "jax.ShapeDtypeStruct",
+        }:
+            shape_node = next(
+                (kw.value for kw in expr.keywords if kw.arg == "shape"), None
+            )
+            if shape_node is None and expr.args:
+                shape_node = expr.args[0]
+            return _rank_from_shape_expr(shape_node)
+        if resolved == "jax.numpy.reshape":
+            shape_node = next(
+                (kw.value for kw in expr.keywords if kw.arg in {"newshape", "shape"}),
+                None,
+            )
+            if shape_node is None and len(expr.args) >= 2:
+                shape_node = expr.args[1]
+            return _rank_from_shape_expr(shape_node)
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "reshape":
+            shape_node = next(
+                (kw.value for kw in expr.keywords if kw.arg in {"newshape", "shape"}),
+                None,
+            )
+            if shape_node is not None:
+                return _rank_from_shape_expr(shape_node)
+            if len(expr.args) == 1:
+                return _rank_from_shape_expr(expr.args[0])
+            if len(expr.args) > 1:
+                if any(isinstance(arg, ast.Starred) for arg in expr.args):
+                    return None
+                return len(expr.args)
+    return None
+
+
+def _check_dot_calls_in_expr(
+    expr: ast.AST,
+    var_ranks: dict[str, int | None],
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Inspect expression AST for high-dimensional jnp.dot(a, b) calls."""
+    if isinstance(expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    if isinstance(expr, ast.Lambda):
+        lam_ranks = dict(var_ranks)
+        for arg in (
+            *expr.args.posonlyargs,
+            *expr.args.args,
+            *expr.args.kwonlyargs,
+        ):
+            lam_ranks[arg.arg] = None
+        if expr.args.vararg:
+            lam_ranks[expr.args.vararg.arg] = None
+        if expr.args.kwarg:
+            lam_ranks[expr.args.kwarg.arg] = None
+        _check_dot_calls_in_expr(expr.body, lam_ranks, aliases, rel_file, findings)
+        return
+    if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        comp_ranks = dict(var_ranks)
+        for gen in expr.generators:
+            for name in _extract_assigned_names(gen.target):
+                comp_ranks[name] = None
+        for child in ast.iter_child_nodes(expr):
+            _check_dot_calls_in_expr(child, comp_ranks, aliases, rel_file, findings)
+        return
+    if isinstance(expr, ast.Call):
+        resolved = _resolve_attr_chain(expr.func, aliases)
+        if resolved == "jax.numpy.dot":
+            a_node: ast.AST | None = expr.args[0] if len(expr.args) >= 1 else None
+            b_node: ast.AST | None = expr.args[1] if len(expr.args) >= 2 else None
+            for kw in expr.keywords:
+                if kw.arg == "a" and a_node is None:
+                    a_node = kw.value
+                elif kw.arg == "b" and b_node is None:
+                    b_node = kw.value
+            if a_node is not None and b_node is not None:
+                rank_a = _infer_expr_rank(a_node, var_ranks, aliases)
+                rank_b = _infer_expr_rank(b_node, var_ranks, aliases)
+                if rank_a is not None and rank_b is not None and rank_a >= 2 and rank_b > 2:
+                    call_src = (
+                        ast.unparse(expr)
+                        if hasattr(ast, "unparse")
+                        else "jnp.dot(...)"
+                    )
+                    if len(call_src) > 120:
+                        call_src = call_src[:117] + "..."
+                    findings.append(
+                        Finding(
+                            rule_id="API-022",
+                            severity="warning",
+                            file=rel_file,
+                            line=expr.lineno,
+                            match=call_src,
+                            recommendation=RULE_RECOMMENDATIONS["API-022"],
+                        )
+                    )
+    for child in ast.iter_child_nodes(expr):
+        _check_dot_calls_in_expr(child, var_ranks, aliases, rel_file, findings)
+
+
+def _scan_dot_stmt_list(
+    stmts: list[ast.stmt],
+    var_ranks: dict[str, int | None],
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Linearly track variable ranks across statements and flag API-022."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                _check_dot_calls_in_expr(dec, var_ranks, aliases, rel_file, findings)
+            _scan_dot_func_scope(stmt, aliases, rel_file, findings)
+        elif isinstance(stmt, ast.ClassDef):
+            for dec in stmt.decorator_list:
+                _check_dot_calls_in_expr(dec, var_ranks, aliases, rel_file, findings)
+            for base in stmt.bases:
+                _check_dot_calls_in_expr(base, var_ranks, aliases, rel_file, findings)
+            _scan_dot_stmt_list(stmt.body, {}, aliases, rel_file, findings)
+        elif isinstance(stmt, ast.Assign):
+            _check_dot_calls_in_expr(stmt.value, var_ranks, aliases, rel_file, findings)
+            rhs_rank = _infer_expr_rank(stmt.value, var_ranks, aliases)
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    var_ranks[tgt.id] = rhs_rank
+                else:
+                    for name in _extract_assigned_names(tgt):
+                        var_ranks[name] = None
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                _check_dot_calls_in_expr(
+                    stmt.value, var_ranks, aliases, rel_file, findings
+                )
+            ann_rank = _jaxtyping_annotation_rank(stmt.annotation, aliases)
+            rhs_rank = (
+                _infer_expr_rank(stmt.value, var_ranks, aliases)
+                if stmt.value is not None
+                else None
+            )
+            final_rank = rhs_rank if rhs_rank is not None else ann_rank
+            if isinstance(stmt.target, ast.Name):
+                var_ranks[stmt.target.id] = final_rank
+            else:
+                for name in _extract_assigned_names(stmt.target):
+                    var_ranks[name] = None
+        elif isinstance(stmt, ast.AugAssign):
+            _check_dot_calls_in_expr(stmt.value, var_ranks, aliases, rel_file, findings)
+            if isinstance(stmt.target, ast.Name):
+                var_ranks[stmt.target.id] = None
+        elif isinstance(stmt, ast.Delete):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    var_ranks.pop(tgt.id, None)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _check_dot_calls_in_expr(
+                    item.context_expr, var_ranks, aliases, rel_file, findings
+                )
+                if item.optional_vars is not None:
+                    for name in _extract_assigned_names(item.optional_vars):
+                        var_ranks[name] = None
+            _scan_dot_stmt_list(stmt.body, var_ranks, aliases, rel_file, findings)
+        elif isinstance(stmt, ast.If):
+            _check_dot_calls_in_expr(stmt.test, var_ranks, aliases, rel_file, findings)
+            body_ranks = dict(var_ranks)
+            _scan_dot_stmt_list(stmt.body, body_ranks, aliases, rel_file, findings)
+            else_ranks = dict(var_ranks)
+            _scan_dot_stmt_list(stmt.orelse, else_ranks, aliases, rel_file, findings)
+            for key in set(body_ranks) | set(else_ranks):
+                if body_ranks.get(key) == else_ranks.get(key):
+                    var_ranks[key] = body_ranks.get(key)
+                else:
+                    var_ranks[key] = None
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _check_dot_calls_in_expr(stmt.iter, var_ranks, aliases, rel_file, findings)
+            loop_ranks = dict(var_ranks)
+            for name in _extract_assigned_names(stmt.target):
+                loop_ranks[name] = None
+                var_ranks[name] = None
+            _scan_dot_stmt_list(stmt.body, loop_ranks, aliases, rel_file, findings)
+            else_ranks = dict(var_ranks)
+            _scan_dot_stmt_list(stmt.orelse, else_ranks, aliases, rel_file, findings)
+            for key in set(loop_ranks) | set(else_ranks):
+                if (
+                    loop_ranks.get(key) != var_ranks.get(key)
+                    or else_ranks.get(key) != var_ranks.get(key)
+                ):
+                    var_ranks[key] = None
+        elif isinstance(stmt, ast.While):
+            _check_dot_calls_in_expr(stmt.test, var_ranks, aliases, rel_file, findings)
+            loop_ranks = dict(var_ranks)
+            _scan_dot_stmt_list(stmt.body, loop_ranks, aliases, rel_file, findings)
+            else_ranks = dict(var_ranks)
+            _scan_dot_stmt_list(stmt.orelse, else_ranks, aliases, rel_file, findings)
+            for key in set(loop_ranks) | set(else_ranks):
+                if (
+                    loop_ranks.get(key) != var_ranks.get(key)
+                    or else_ranks.get(key) != var_ranks.get(key)
+                ):
+                    var_ranks[key] = None
+        elif isinstance(stmt, ast.Try):
+            try_ranks = dict(var_ranks)
+            _scan_dot_stmt_list(stmt.body, try_ranks, aliases, rel_file, findings)
+            branch_maps = [try_ranks]
+            for handler in stmt.handlers:
+                h_ranks = dict(var_ranks)
+                if handler.name:
+                    h_ranks[handler.name] = None
+                _scan_dot_stmt_list(handler.body, h_ranks, aliases, rel_file, findings)
+                branch_maps.append(h_ranks)
+            if stmt.orelse:
+                o_ranks = dict(try_ranks)
+                _scan_dot_stmt_list(stmt.orelse, o_ranks, aliases, rel_file, findings)
+                branch_maps.append(o_ranks)
+            for key in {k for m in branch_maps for k in m}:
+                vals = {m.get(key) for m in branch_maps}
+                var_ranks[key] = next(iter(vals)) if len(vals) == 1 else None
+            if stmt.finalbody:
+                _scan_dot_stmt_list(
+                    stmt.finalbody, var_ranks, aliases, rel_file, findings
+                )
+        else:
+            for child in ast.iter_child_nodes(stmt):
+                _check_dot_calls_in_expr(child, var_ranks, aliases, rel_file, findings)
+
+
+def _scan_dot_func_scope(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Scan a single function scope with parameter annotations for API-022."""
+    all_args = [
+        *func_node.args.posonlyargs,
+        *func_node.args.args,
+        *func_node.args.kwonlyargs,
+    ]
+    param_names = {arg.arg for arg in all_args}
+    if func_node.args.vararg:
+        param_names.add(func_node.args.vararg.arg)
+    if func_node.args.kwarg:
+        param_names.add(func_node.args.kwarg.arg)
+    local_aliases = (
+        {k: v for k, v in aliases.items() if k not in param_names}
+        if param_names
+        else aliases
+    )
+    var_ranks: dict[str, int | None] = {}
+    for arg in all_args:
+        rank = _jaxtyping_annotation_rank(arg.annotation, local_aliases)
+        if rank is not None:
+            var_ranks[arg.arg] = rank
+    _scan_dot_stmt_list(func_node.body, var_ranks, local_aliases, rel_file, findings)
+
+
+def _check_jax_0122_api_deprecations(
+    tree: ast.AST,
+    aliases: dict[str, str],
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Check API-021 (qr mode='full') and API-022 (high-dim jnp.dot)."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        resolved = _resolve_attr_chain(node.func, aliases)
+        if resolved == "jax.numpy.linalg.qr":
+            mode_kw = next((kw for kw in node.keywords if kw.arg == "mode"), None)
+            if mode_kw is not None:
+                is_full = (
+                    isinstance(mode_kw.value, ast.Constant)
+                    and mode_kw.value.value == "full"
+                )
+            elif len(node.args) >= 2:
+                is_full = (
+                    isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value == "full"
+                )
+            else:
+                is_full = False
+            if is_full:
+                call_src = (
+                    ast.unparse(node)
+                    if hasattr(ast, "unparse")
+                    else "jnp.linalg.qr(..., mode='full')"
+                )
+                if len(call_src) > 120:
+                    call_src = call_src[:117] + "..."
+                findings.append(
+                    Finding(
+                        rule_id="API-021",
+                        severity="warning",
+                        file=rel_file,
+                        line=node.lineno,
+                        match=call_src,
+                        recommendation=RULE_RECOMMENDATIONS["API-021"],
+                    )
+                )
+
+    if isinstance(tree, ast.Module):
+        _scan_dot_stmt_list(tree.body, {}, aliases, rel_file, findings)
 
 
 def audit_config_flags(
@@ -2930,9 +3491,6 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
             typing_tracker.has_package_wide_hook
             or typing_tracker.jaxtyping_anchor is not None
         ):
-            fa_sev = (
-                "warning" if typing_tracker.has_package_wide_hook else "info"
-            )
             fa_match = (
                 "from __future__ import annotations in --jaxtyping-packages repository"
                 if typing_tracker.has_package_wide_hook
@@ -2942,7 +3500,7 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
                 findings.append(
                     Finding(
                         rule_id="IDIOM-004",
-                        severity=fa_sev,
+                        severity="warning",
                         file=rel_f,
                         line=fa_ln,
                         match=fa_match,
@@ -2958,13 +3516,30 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
             findings.append(
                 Finding(
                     rule_id="IDIOM-009",
-                    severity="info",
+                    severity="warning",
                     file=sh_file,
                     line=sh_line,
                     match=f"{sh_match} without jax_num_cpu_devices in tests/conftest.py",
                     recommendation=RULE_RECOMMENDATIONS["IDIOM-009"],
                 )
             )
+
+        if (
+            typing_tracker.declares_modern_jax
+            and not typing_tracker.declares_scipy
+            and typing_tracker.scipy_usage_anchors
+        ):
+            for sc_file, sc_line, sc_match in typing_tracker.scipy_usage_anchors:
+                findings.append(
+                    Finding(
+                        rule_id="DEPS-006",
+                        severity="warning",
+                        file=sc_file,
+                        line=sc_line,
+                        match=sc_match,
+                        recommendation=RULE_RECOMMENDATIONS["DEPS-006"],
+                    )
+                )
 
         if (
             typing_tracker.jaxtyping_anchor is not None

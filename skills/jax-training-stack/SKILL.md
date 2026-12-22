@@ -18,11 +18,12 @@ Use this skill to design and implement model authoring, optimization, checkpoint
 
 ```toml
 dependencies = [
-  "jax>=0.12.2",
+  "jax>=0.12.2",             # fixes TPU eigh (>256 rows); requires ml_dtypes>=0.7.0
   "flax>=0.12.12",
   "optax>=0.2.9",
   "orbax-checkpoint>=0.12.13",
   "grain>=0.2.19",
+  # "scipy>=1.14",           # optional in 0.12.2; declare explicitly if importing scipy or jax.experimental.sparse.linalg
 ]
 ```
 
@@ -34,11 +35,11 @@ dependencies = [
    Use **Equinox (`equinox`)** -- the co-equal de facto standard alongside Flax NNX, integrating seamlessly with **Diffrax** (ODE/SDE/CDE), **Optimistix** (nonlinear optimization/implicit diff), **Lineax** (linear solvers), **jaxtyping**, and **`Pyright` / `basedpyright`**.
 3. **Production LLM Pretraining or Diffusion Pretraining (Skip Custom Boilerplate):**
    - **MaxText**: Pure Python/JAX LLM pretraining (Gemma 4 26B MoE/31B Dense, DeepSeek-V3 Engram/mHC, Qwen3/3.8, Olmo MoE, Kimi-K2/K3, Llama, 4 context-parallel strategies, Muon/MuonClip, Blackwell NVFP4). Replaces legacy T5X/PaxML/Praxis. Size Roofline & ICI/DCN communication bounds with **`jax-ml/scaling-book`** ("How To Scale Your Model", `jax-ml.github.io/scaling-book`).
-   - **MaxDiffusion**: Flux/Flux.2-Klein, Wan 2.1/2.2 27B Dual-Expert DiT, LTX-2 Video, SDXL with 2D Ulysses+Ring CP and Tokamax Ring Attention. Follow Lightricks video-diffusion lessons: unit-test sharding on CPU first (`jax_num_cpu_devices`, see `jax-testing-debugging`), wrap repeated blocks in `lax.fori_loop` to shrink compile time/HBM, and benchmark MFU against **MaxText**.
+   - **MaxDiffusion**: Flux/Flux.2-Klein, Wan 2.1/2.2 27B Dual-Expert DiT, LTX-2 Video, SDXL with 2D Ulysses+Ring CP and Tokamax Ring Attention. For **continuous `batch=1` video/world-model streaming**, use **Ulysses CP** (outperforms TP/Ring on per-step latency) with **native BF16 — ban FP8** to prevent cross-chunk quantization drift. Unit-test sharding on virtual multi-CPU devices (`jax_num_cpu_devices`, see `jax-testing-debugging`), wrap repeated blocks in `lax.fori_loop`, and benchmark MFU against **MaxText**.
 4. **Minimal & Research LLM Implementations (Post-Transformers-v5):**
    Hugging Face `transformers` v5 (Dec 2025) removed all `Flax*` classes. Use **`jax-ml/jax-llm-examples`** (high-performance pure-JAX Gemma 4, DeepSeek R1, Llama 4, Qwen 3, Kimi K2, OpenAI GPT-OSS, Nemotron 3 Nano), **Bonsai (`jax-ml/bonsai`)** (lightweight NNX Gemma 3, Qwen 3, Mamba-2, DINOv3), **Levanter (`marin-community/levanter`)** (Haliax named axes), or **EasyDeL**.
 5. **LLM Post-Training, Reasoning & Agentic RL:**
-   Use **Tunix (`google-tunix 0.1.8+`)**: SFT, LoRA/QLoRA (Qwix), DPO, PPO, GRPO, GSPO, distillation, and multi-turn Agentic RL with async rollouts. Scale RL fleets with **`tpu-sync-jax` (`0.1.1+`)**, **`llm-d 1.1`** cooperative time-slicing (>70% duty cycle), **GKE Agent Sandbox (GA)** + RL SDK, and **OpenRL (CNCF Sandbox)**.
+   Use **Tunix (`google-tunix 0.1.8+`)**: SFT, LoRA/QLoRA (Qwix), DPO, PPO, GRPO, GSPO, distillation, and multi-turn Agentic RL with async rollouts. Scale RL fleets with **`tpu-sync-jax` (`0.1.1+`)** (validated on `Cloud TPU v6e` and `TPU7x`; strictly match `jaxlib` header ABI), **`llm-d 1.1`** cooperative time-slicing, **GKE Agent Sandbox (GA)** + RL SDK, and **OpenRL (CNCF Sandbox)**.
 
 ## 3. Core 2026 Training Stack Summary
 
@@ -99,16 +100,16 @@ export JAX_COMPILATION_CACHE_DIR="gs://<bucket>/xla-compile-cache"
 # Client uses `pathwaysutils` (0.1.15+) with colocated Python sidecars (Grain/Orbax via shared memory)
 ```
 
-- **3-Layer Cluster-Level Goodput**: Shift from single-chip MTBF to **64-TPU Cube + OCS** availability: (1) **Infrastructure** (healthy cubes + OCS reconfiguration), (2) **Framework** (JAX + Pathways hot-swap, suspend-resume & **N-1 slice** elastic resharding from host-memory snapshots without crashing the client), (3) **Application** (Orbax `0.12.13+` continuous/multi-tier checkpointing + atomic Grain `0.2.19+` replay).
-- **RL Fleet Efficiency**: Use **`tpu-sync-jax` (`0.1.1+`)** for lock-free DMA/DCN trainer-to-sampler weight sync (with auto topology resharding) and **`llm-d 1.1` cooperative time-slicing** to raise RL duty cycle from **~40% to >70%**.
+- **3-Layer Cluster-Level Goodput**: Shift from single-chip MTBF to **64-TPU Cube + OCS** availability (GA `v5e`, `v5p`, `v6e`, `TPU7x`; Preview `TPU 8t` adds native FP4 + SparseCore while `TPU 8i` retires SparseCore for CAE): (1) **Infrastructure** (healthy cubes + OCS reconfiguration), (2) **Framework** (JAX + Pathways hot-swap, suspend-resume & **N-1 slice** elastic resharding from host-memory snapshots without crashing the client), (3) **Application** (Orbax `0.12.13+` continuous/multi-tier checkpointing + atomic Grain `0.2.19+` replay).
+- **RL Fleet Efficiency & ABI Safety**: Use **`tpu-sync-jax` (`0.1.1+`)** for lock-free DMA/DCN trainer-to-sampler weight sync (validated on `Cloud TPU v6e` and `TPU7x` only; its C++ extension must strictly match installed `jaxlib` headers to avoid silent delayed memory corruption — never use retired `tpu-raiden-jax`/`tpu-raiden-torch` or mix public PyPI with private `--extra-index-url`) and **`llm-d 1.1` cooperative time-slicing** to interleave inference into RL idle gaps.
 
 ## 4. Anti-Pattern Checklist
 
-- **Never** use `pip install jax-ai-stack` for JAX 0.12+ projects (pinned to frozen `2025.10.28` / `jax==0.8.0`).
+- **Never** use `pip install jax-ai-stack` for JAX 0.12+ projects (pinned to frozen `2025.10.28` / `jax==0.8.0`), install retired `tpu-raiden-jax`/`tpu-raiden-torch`, or omit `scipy` from dependencies when importing `scipy` / `jax.experimental.sparse.linalg` on `0.12.2+`.
 - **Never** start new code on `flax.linen`, `dm-haiku`, `jaxopt` (EOL), `pytype` (archived; use `Pyrefly`, `Pyright`, or `ty` + `Ruff`), `T5X`, `PaxML`/`Praxis`, `Trax`, `Objax`, or `Elegy`.
 - **Never** store NNX submodules in plain Python `list` or `dict` on Flax `0.12+`; wrap them in `nnx.List([...])` and `nnx.Dict({...})` so PyGraph traversal tracks parameters.
 - **Never** omit `wrt=` in `nnx.Optimizer(...)` or `model` in `optimizer.update(model, grads)` on Flax `0.12+`.
 - **Never** mix Grain/Orbax/telemetry I/O or per-step `.item()`/`print()` syncs inside compiled `train_step` (`J-SANS-IO-STEP`, `J-ASYNC-HOTPATH`), or keep permanent `nnx.bridge` dual wrappers after migration (`J-SINGLE-PATH`).
-- **Never** load distributed checkpoints without an `abstract_state` contract when topology/sharding or dtype changes across runs.
+- **Never** enable FP8 on continuous `batch=1` video/world-model streaming rollouts (use Ulysses CP + native BF16), or load distributed checkpoints without an `abstract_state` contract when topology/sharding or dtype changes.
 - **Never** leave the data loader uncheckpointed in long runs; checkpoint Grain's `DatasetIterator` atomically with Orbax so crashes or loss spikes rewind to the exact sample.
-- **Never** allocate multi-slice TPUs without persistent GCS compilation caching, a single-CPU sharding test (`lax.fori_loop` for repeated blocks), or `tpu-sync-jax` + `llm-d 1.1` time-slicing for large RL loops.
+- **Never** allocate multi-slice TPUs without persistent GCS compilation caching (`JAX_COMPILATION_CACHE_DIR`), a virtual multi-CPU sharding test (`jax_num_cpu_devices`, plus `lax.fori_loop` for repeated blocks), or strict `jaxlib` ABI matching for `tpu-sync-jax`.

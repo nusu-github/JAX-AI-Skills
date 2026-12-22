@@ -6,7 +6,7 @@ Reference for large-scale distributed runtimes, official JAX foundation-model su
 
 ## 1. Cloud Pathways (GA) & 3-Layer Cluster Reliability
 
-**Cloud Pathways** (GA on GKE Nov 9, 2026; **Cluster Director Slurm** Preview) is Google's distributed runtime built on open-source **IFRT** (Interim Framework Runtime) for scaling single-controller JAX across multi-slice / multi-pod Cloud TPUs (GA on `TPU v5e`, `v6e` Trillium, and `TPU7x` Ironwood; announced 8th-gen `TPU 8t` / `8i` / `8tx` / `8i Max` SKUs are Preview / Coming Soon):
+**Cloud Pathways** (GA on GKE Nov 9, 2026; **Cluster Director Slurm** Preview) is Google's distributed runtime built on open-source **IFRT** (Interim Framework Runtime) for scaling single-controller JAX across multi-slice / multi-pod Cloud TPUs (GA on **`TPU v5e`**, **`TPU v5p`**, **`v6e` Trillium**, and **`TPU7x` Ironwood**; Preview 8th-gen SKUs: **`TPU 8t`** training with native **FP4** + SparseCore, **`TPU 8i`** inference where **SparseCore is retired and replaced by CAE** [Collectives Acceleration Engine] + FP4, plus **`8tx`** / **`8i Max`**):
 
 ### 1.1 Concrete Runtime Configuration & Capabilities
 
@@ -18,7 +18,7 @@ export JAX_COMPILATION_CACHE_DIR="gs://<bucket>/xla-compile-cache"
 ```
 
 - **Client Ergonomics (`JAX_PLATFORMS=proxy` + `pathwaysutils 0.1.15+`)**: One Python controller client drives multi-slice topologies over Data Center Networks (DCN) and intra-pod ICI via **Megascale XLA** async HLO dispatch, supporting heterogeneous MPMD, disaggregated serving, and RL training/rollout loops cleanly.
-- **Persistent GCS Compilation Caching**: Shares compiled XLA executables across slices and restarts via Cloud Storage (`JAX_COMPILATION_CACHE_DIR`), eliminating multi-minute cold recompilation stalls.
+- **Persistent GCS Compilation Caching**: Shares compiled XLA executables across slices and restarts via Cloud Storage (`JAX_COMPILATION_CACHE_DIR`), eliminating multi-minute cold recompilation stalls (JAX `0.12.2` fixed multi-process CPU cache keys and Python 3.14 `compression.zstd`).
 - **Colocated Python Sidecars**: Client-side colocated Python sidecars (with **shared-memory** support) run **Grain** data loading and **Orbax** checkpointing (`orbax-checkpoint>=0.12.13`, including slice-0-down colocated save resilience and `v1.training.pathways.Snapshotter`) directly on TPU hosts without serializing payloads back through the coordinator process.
 - **Suspend-Resume & Elastic Training (`N-1` Slices)**: `pathwaysutils` (`0.1.15+`) supports fast job suspend-resume and maintains host-memory snapshots to dynamically reshard training down to **`N-1` slices** upon hardware faults without crashing the Python client.
 - **Interactive Mode & Shared Pathways Service**: Run interactive notebook/terminal multi-slice debugging or share elastic on-demand TPU slice pools across multiple users and jobs.
@@ -37,7 +37,7 @@ At superpod scale, shift reliability engineering from single-chip MTBF to **cube
 
 - **Cloud Storage Rapid (`Rapid Bucket` + `Rapid Cache`)**: Formerly Anywhere Cache; provides zonal NVMe/memory-backed read/write acceleration for GCS training datasets and async Orbax checkpoints.
 - **Google Cloud Managed Lustre (GA)**: Managed parallel POSIX filesystem delivering **125-1000 MB/s per TiB** (up to **8 PB**) for high-concurrency checkpoint bursts and staging.
-- **TPUDirect RDMA & TPUDirect Storage (8th-gen `TPU 8t` Preview)**: **TPUDirect RDMA** streams directly `HBM <-> NIC` bypassing host CPU/DRAM; **TPUDirect Storage** performs direct DMA from TPU HBM to **Managed Lustre 10T** (up to **10x faster** storage access than Ironwood).
+- **TPUDirect RDMA & TPUDirect Storage (8th-gen `TPU 8t` Preview)**: **TPUDirect RDMA** streams directly `HBM <-> NIC` bypassing host CPU/DRAM; **TPUDirect Storage** performs direct DMA from TPU HBM to **Managed Lustre 10T**.
 
 ---
 
@@ -48,7 +48,7 @@ At superpod scale, shift reliability engineering from single-chip MTBF to **cube
 MaxText is the official pure Python/JAX LLM pretraining reference (replacing legacy **T5X**, **PaxML**, and **Praxis**):
 - **Supported flagship architectures**: **Gemma 4** (26B MoE / 31B Dense), **DeepSeek-V3** (Engram / mHC), **Qwen3 / 3.8**, **Olmo MoE**, **Kimi-K2 / Kimi-K3**, and **Llama** families.
 - **Parallelism, optimizers & numerics**: Four composable context-parallelism strategies (Ring, Ulysses, 2D Ring+Ulysses, and Load-Balanced CP), built-in **Muon / MuonClip** optimizers, **NVFP4** training support for NVIDIA Blackwell GPUs, FP8 recipes for `TPU7x` Ironwood / Hopper, and Tokamax (`0.0.19+`) kernels.
-- **Ecosystem loop**: Includes an `lm-eval` evaluation harness and direct handoff to **Tunix** for post-training and **vLLM-JAX** (`tpu-inference`) / **SGLang-JAX** for serving.
+- **Ecosystem loop**: Includes an `lm-eval` evaluation harness and direct handoff to **Tunix** for post-training and **vLLM-JAX** (`vllm-project/tpu-inference` -> `vllm-project/vllm-jax`) / **SGLang-JAX** for serving.
 - **Built-in agent guidance**: Always inspect `AGENTS.md` and `.agents/skills/` inside `AI-Hypercomputer/maxtext` before editing MaxText configs or custom layers.
 
 ### MaxDiffusion (`AI-Hypercomputer/maxdiffusion`) - Image & Video DiT
@@ -56,10 +56,13 @@ MaxText is the official pure Python/JAX LLM pretraining reference (replacing leg
 Official JAX reference for large-scale diffusion training and inference:
 - **Architectures**: **Flux / Flux.2-Klein**, **Wan 2.1 / Wan 2.2** (27B Dual-Expert DiT), **LTX-2 Video**, and **SDXL**.
 - **Scaling & speed**: **2D Ulysses + Ring Context Parallelism**, **Tokamax Ring Attention**, and **SenCache / MagCache** accelerated inference caching.
-- **Lightricks Video Diffusion Lessons**:
+- **Continuous `batch=1` Video / World-Model Streaming Rules**:
+  - Use **Ulysses Context Parallelism** (`lax.all_to_all` head/sequence transpose) rather than TP (skinny `batch=1` GEMMs underutilize MXUs) or Ring Attention (sequential hop latency on short chunks).
+  - **Ban FP8** on continuous `batch=1` video/world-model streaming rollouts; keep **native BF16** to prevent cross-chunk quantization drift across rollout chunks, and enable `JAX_COMPILATION_CACHE_DIR` for fast worker restarts.
+- **Video Diffusion Engineering Lessons**:
   - Benchmark MFU directly against **MaxText** as a concrete baseline rather than guessing target utilization.
   - Wrap stacked transformer/denoising blocks in **`jax.lax.fori_loop`** to shrink XLA compile times and peak HBM overhead.
-  - Unit-test sharding logic on a **single cheap CPU** (via virtual CPU devices) before reserving TPU slices.
+  - Unit-test sharding logic via **virtual multi-CPU devices** (`jax.config.update("jax_num_cpu_devices", 8)`) before reserving TPU slices.
 
 ### Roofline & Parallelism Math (`jax-ml/scaling-book`)
 
@@ -109,8 +112,8 @@ grpo_config = GRPOConfig(
 
 | Component | Role in RL Fleet | Key Impact / Pattern |
 | :--- | :--- | :--- |
-| **`tpu-sync-jax` (`0.1.1+`, `google/tpu-sync`)** | Native C++ weight sync & KV tiering outside XLA | Lock-free `PJRT_RawBuffer` aliases sync trainer -> sampler weights over async DMA/DCN with **automatic tile-aware strided resharding** across topologies (up to **223 GB/s** PCIe Gen5 D2H+H2D on Ironwood, **~192 Gbps** 1x / **~350 Gbps** 2x NIC). |
-| **`llm-d 1.1` Cooperative Time-Slicing (CNCF Sandbox, Dec 2026)** | Interleave async inference into RL idle gaps | Runs priority-gated inference (`llm-d-async-processor` + QoS admission) during rollout/weight-sync stalls, boosting RL duty cycle from **~40% to >70%** without hurting convergence. |
+| **`tpu-sync-jax` (`0.1.1+`, `google/tpu-sync`)** | Native C++ weight sync & KV tiering outside XLA | Lock-free `PJRT_RawBuffer` aliases sync trainer -> sampler weights over async DMA/DCN with **automatic tile-aware strided resharding** (`~200 GB/s` bidirectional PCIe bandwidth). Validated on **`Cloud TPU v6e`** and **`TPU7x` only**. **ABI & Supply-Chain Warning**: Its C++ extension compiles against specific `jaxlib` headers (`versions.bzl` covers `0.10.0`-`0.12.0`; `0.12.2` not yet listed) — a `jaxlib` mismatch does not fail import and causes **delayed memory corruption**. Never install retired/unmanaged `tpu-raiden-jax` / `tpu-raiden-torch` or mix public PyPI with private `--extra-index-url`. |
+| **`llm-d 1.1` Cooperative Time-Slicing (CNCF Sandbox, Dec 2026)** | Interleave async inference into RL idle gaps | Runs priority-gated inference (`llm-d-async-processor` + QoS admission) during rollout/weight-sync stalls to raise RL fleet utilization without hurting convergence. |
 | **GKE Agent Sandbox (GA) + RL SDK** | Isolated tool/code execution for Agentic RL | Sandboxes untrusted agent tool calls at scale via an RL orchestration SDK decoupled from accelerator pods. |
 | **OpenRL (CNCF Sandbox)** | Standardized RL environment & agent interfaces | Portable environment/orchestration contracts across heterogeneous training and rollout backends. |
 

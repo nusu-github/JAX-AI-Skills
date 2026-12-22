@@ -8,12 +8,12 @@ Choose the serving runtime that matches workload control flow (autoregressive to
 
 | Workload Profile | Recommended Runtime | Model Format / State | Key Advantages |
 | :--- | :--- | :--- | :--- |
-| **LLM / VLM Serving (OpenAI API, PagedAttention)** | **vLLM-JAX** (`vllm-project/vllm-jax`; active code in `tpu-inference`) | JAX (`MaxText` / `Bonsai` / Safetensors) | Continuous batching, Pallas Ragged Paged Attention, `vllm-tpu 0.35+` GKE recipes |
+| **LLM / VLM Serving (OpenAI API, PagedAttention)** | **vLLM-JAX** (`vllm-project/tpu-inference` -> `vllm-project/vllm-jax`) | JAX (`MaxText` / `Bonsai` / Safetensors) | Continuous batching, Pallas Ragged Paged Attention, `vllm-tpu>=0.35.0` GKE recipes |
 | **LLM / VLM Serving (Multi-turn prefix sharing, MoE)** | **SGLang-JAX** (`sgl-project/sglang-jax`) | Native JAX/TPU (`Qwen3`, `DeepSeek`, `Gemma`) | Radix Tree KV cache, FlashAttention, TP, multimodal (`Wan`, `Qwen-VL`) |
-| **PyTorch LLM on Cloud TPU (Unmodified model)** | **vLLM-TorchTPU** / **SGLang-TorchTPU** | PyTorch HF model + Safetensors | Zero JAX rewrite (`TorchTPU` OSS `torch_tpu`); shares TPU lowering ecosystem |
+| **PyTorch LLM on Cloud TPU (Unmodified model)** | **vLLM-TorchTPU** (`vllm-project/vllm-torchtpu`) / **SGLang-TorchTPU** | PyTorch HF model + Safetensors | Zero JAX rewrite (`TorchTPU` OSS `torch_tpu`); separate from JAX `vllm-jax` |
 | **Kubernetes Multi-Node Fleet, E/P/D Split & RL Slicing** | **`llm-d 1.1`** (`llm-d/llm-d`, CNCF Sandbox) | vLLM / SGLang pods across GPU & TPU | Prefix/QoS admission, gRPC E/P/D `DisaggregatedSet`, Multi-Cluster Hub, ThunderAgent |
-| **High-Speed TPU KV Tiering & RL Weight Sync** | **`TPU Sync`** (`google/tpu-sync` `0.1.1+`, Apache-2.0) | `tpu-sync-jax` / `tpu-sync-torch` (`PJRT_RawBuffer`) | Lock-free native C++ DMA/DCN outside XLA; >90% KV transfer latency cut |
-| **Non-LLM / Unary Server (Recommenders, Diffusion, Vision)** | **XLA Serving Engine (`XSE`, `openxla/xla-serving`; formerly NSE)** | **StableHLO** (`xla-saved-model`) + **TensorStore** weights | Python-free C++ PJRT binary, fast parallel loading, dynamic batching, AOT |
+| **High-Speed TPU KV Tiering & RL Weight Sync** | **`TPU Sync`** (`google/tpu-sync` `0.1.1+`, Apache-2.0) | `tpu-sync-jax` / `tpu-sync-torch` (`PJRT_RawBuffer`) | Lock-free native C++ DMA/DCN outside XLA (`v6e` / `TPU7x`); strict `jaxlib` ABI lock |
+| **Non-LLM / Unary Server (Recommenders, Diffusion, Vision)** | **XLA Serving Engine (`XSE`, `openxla/xla-serving`)** | **StableHLO** (`xla-saved-model`) + **TensorStore** weights | Python-free C++ PJRT binary, `ModelRunner`, C++ `Interpreter`, `--xprof_port=8888`, AOT |
 | **Standalone Native Binary (C++ / Rust / Go)** | **Direct PJRT C API (`pjrt_c_api.h`)** | **AOT `.pjrt`** or **StableHLO** (`PJRT_Client_Compile`) | Zero Python/serving framework; ms AOT deserialize or portable StableHLO |
 | **Mobile / Edge / NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)** | Full-integer `.tflite` flatbuffer | Static-range QAT, `ML Drift` cross-platform GPU engine, vendor NPU delegates |
 | **Vulkan / Metal / Embedded / RISC-V** | **`jax.export` (StableHLO) -> IREE (`iree-compile`)** | `.vmfb` + C `iree-runtime` | Tiny C VM/HAL runtime where XLA/PJRT plugins are not available |
@@ -24,11 +24,11 @@ Choose the serving runtime that matches workload control flow (autoregressive to
 
 ## 2. LLM Production Serving on TPU & Multi-Host
 
-### 2.1 vLLM-JAX (`vllm-project/vllm-jax` / `vllm-project/tpu-inference`)
+### 2.1 vLLM-JAX (`vllm-project/vllm-jax` / `vllm-project/tpu-inference`) vs. `vllm-torchtpu`
 
-In **October 2026**, `vllm-project/tpu-inference` began splitting into **`vllm-jax`** (pure JAX models) and **`vllm-torchtpu`** (PyTorch-native TPU serving); during the repository transition, active source code, issues, PRs, and wheel releases (`vllm-tpu 0.35+`) remain hosted in **`vllm-project/tpu-inference`**:
+`vllm-project/tpu-inference` is renaming/migrating to **`vllm-project/vllm-jax`** (pure JAX models on TPU). Until the migration completes, active source code, issues, PRs, and wheel releases (`vllm-tpu>=0.35.0`) remain hosted in **`vllm-project/tpu-inference`**. PyTorch-native TPU serving is a **separate** project: **`vllm-project/vllm-torchtpu`** (`vllm-torchtpu`).
 - **Core Mechanisms**: Continuous batching scheduler, PagedAttention backed by **Pallas Ragged Paged Attention** (`batched_ragged_paged_attention` / Tokamax `batched_rpa`), Tensor Parallelism, Pipeline/Expert Parallelism, and standard vLLM OpenAI-compatible HTTP/gRPC endpoints + Prometheus telemetry.
-- **Supported TPUs**: GA on Cloud TPU `v5e`, **`v6e` (Trillium)**, and **`TPU7x` (Ironwood, GA Mar 2026)**; announced 2026 8th-gen SKUs (**`TPU 8i`**, **`TPU 8i Max`**, **`TPU 8tx`**) are in **Preview / Coming Soon**.
+- **Supported TPUs**: GA Compute Engine TPUs are `v5e`, **`v5p`** *(listed as experimental in `vllm-jax`)*, **`v6e` (Trillium)**, and **`TPU7x` (Ironwood, GA Mar 2026)**; announced 2026 8th-gen SKUs (**`TPU 8i`**, **`TPU 8i Max`**, **`TPU 8tx`**) are in **Preview / Coming Soon**.
 
 ```bash
 # Install and verify vLLM-JAX (vllm-tpu 0.35+) on a TPU VM
@@ -58,32 +58,30 @@ Engineered by LMSYS from the ground up in JAX for Cloud TPUs:
 
 | Accelerator | Availability & Specs | Quantization Sweet Spot | Serving Role |
 | :--- | :--- | :--- | :--- |
+| **TPU v5p** | **GA**; 95 GiB usable (96 GiB phys) HBM/chip; 8,960 chips/Pod (3D torus); FP8; 4 SparseCores/chip | **Qwix `fp8` / `int8`** | Large multi-host serving & training pods |
 | **TPU v6e (Trillium)** | **GA**; 32 GB HBM/chip; 2 SparseCores | **Qwix `int8` / `int4` weight-only** | Cost-efficient 8B-70B inference on 1-8 chips |
 | **TPU7x Ironwood** | **GA (Mar 2026)**; 192 GB HBM/chip; dual-chiplet (`TP=2` fast die-to-die); **FP8** MXU; 2 SparseCores (4 physical) | **Qwix `fp8`** + FP8 KV cache + Tokamax MLA | Flagship GA long-context & MoE serving (42.5 ExaFLOPS/Pod) |
-| **TPU 8i (2026)** | **Preview / Coming Soon**; **288 GB HBM**, **384 MB SRAM (VMEM)**, **8,601 GB/s** HBM BW, **10.1 PFLOPs FP4**; **Boardfly** (1,152 chips/Pod) + **CAE** | **FP4 / FP8** weights + on-silicon KV caches | Dedicated high-throughput agentic/MoE inference (~80% better perf/dollar vs. Ironwood) |
+| **TPU 8i (2026)** | **Preview / Coming Soon**; **288 GB HBM**, **384 MB SRAM (VMEM)**, **8,601 GB/s** HBM BW, **10.1 PFLOPs FP4**; **Boardfly** (1,152 chips/Pod); **SparseCore retired (replaced by CAE)** | **FP4 / FP8** weights + on-silicon KV caches | Dedicated high-throughput agentic/MoE inference |
 | **`TPU 8i Max` (Nov 2026)** | **Preview / Coming Soon**; **Dual TPU 8i chips on one package** -- **2x compute**, **2x SRAM**, and **2x HBM bandwidth** | **FP4 / FP8** + massive on-chip KV residency | **Ultra-long-context** & dense multi-agent inference needing maximum per-package BW/SRAM |
 | **`TPU 8tx` (Nov 2026)** | **Preview / Coming Soon**; 8th-gen **confidential computing** TPU with **5th Gen AMD EPYC** host CPUs | **FP4 / FP8 / BF16** (deterministic RTN) | **Hardware-isolated confidential inference** & regulated training/serving workloads |
 
-Combine **Qwix PTQ (`0.1.10+`)** (`int8`, `fp8`, `int4`, plus KV-cache quantization; always use deterministic **RTN** -- never Stochastic Rounding -- at inference) with **Tokamax (`0.0.19+`)** kernels (`batched_rpa`, `fused_moe`, `sparse_mla`) and TPU 8i **Collectives Acceleration Engine (CAE)** via Pallas/Mosaic. On **Ironwood (`TPU7x`)**, set **`TP=2`** as the inner axis to exploit its dual-chiplet die-to-die link.
+Combine **Qwix PTQ (`0.1.10+`)** (`int8`, `fp8`, `int4`, plus KV-cache quantization; always use deterministic **RTN** -- never Stochastic Rounding -- at inference) with **Tokamax (`0.0.19+`)** kernels (`batched_rpa`, `fused_moe`, `sparse_mla`) and TPU 8i **Collectives Acceleration Engine (CAE)** via Pallas/Mosaic (SparseCore is retired on 8i). On **Ironwood (`TPU7x`)**, set **`TP=2`** as the inner axis to exploit its dual-chiplet die-to-die link.
 
 ### 2.4 High-Speed TPU KV Tiering & RL Transfers: `TPU Sync` (`google/tpu-sync` `0.1.1+`)
 
 Open-sourced in **November 2026** (Apache-2.0), **`TPU Sync`** (`https://github.com/google/tpu-sync`) eliminates XLA graph bottlenecks for KV-cache tiering and RL parameter updates:
 - **Zero-XLA Lock-Free Data Path**: Uses raw PJRT buffer aliases (**`PJRT_RawBuffer`**) without acquiring exclusive PJRT usage locks, running in native C++ **outside the XLA graph** (zero runtime XLA compilation in the transfer path).
-- **Compute-Overlapped DMA / DCN**: Overlaps asynchronous DMA and multi-NIC DCN transfers with active model compute (with built-in DMA pacing) across tiered storage: **TPU HBM <-> Host DRAM <-> Local SSD <-> Google Cloud Managed Lustre**.
-- **Measured Throughput & Impact**:
-  - **PCIe Gen5**: Up to **223 GB/s** aggregate D2H + H2D per Ironwood host (near the 256 GB/s hardware ceiling).
-  - **NIC / DCN**: **~192 Gbps** on a single 200 Gbps NIC, or **~350 Gbps** across dual 200 Gbps NICs with NUMA-aware multi-NIC striping.
-  - **LLM Serving Gains**: **>90% KV transfer latency cut** on large MoEs (Qwen3 235B drops from several seconds to **~230 ms**), **60-90% TTFT reduction** (235B-480B MoE), and **30-70% output throughput gain** under sustained spikes.
-- **Packaging & RL Sync**: Install Python wheels **`tpu-sync-jax`** (`0.1.1+`) and **`tpu-sync-torch`**. Acts as the KV-cache / Prefill-Decode connector for **`llm-d 1.1`**, **`vLLM-TorchTPU`**, and **`SGLang-TorchTPU`**, and provides **RL trainer-to-sampler weight synchronization** with automatic tile-aware strided resharding for **Pathways** and multi-controller JAX (**McJAX**) pipelines.
+- **Compute-Overlapped DMA / DCN**: Overlaps asynchronous DMA and multi-NIC DCN transfers with active model compute (with built-in DMA pacing) across tiered storage: **TPU HBM <-> Host DRAM <-> Local SSD <-> Google Cloud Managed Lustre** (`~200 GB/s bidirectional PCIe bandwidth` per `tpu-sync/README.md`).
+- **Validated Hardware & Strict `jaxlib` Header ABI Alignment**: Actively validated on **Cloud TPU `v6e` and `TPU7x`** only. `tpu-sync-jax` compiles C++ extensions against specific `jaxlib` headers (`third_party/jax/versions.bzl` currently lists up to `0.12.0`, default `0.11.2`). **If compiled headers disagree with the installed `jaxlib`, import does NOT fail — it causes silent, delayed memory corruption and crashes later elsewhere.**
+- **Packaging & Supply-Chain Warning**: Install **`tpu-sync-jax`** (`0.1.1+`) or **`tpu-sync-torch`**. **Never install retired `tpu-raiden-jax` or `tpu-raiden-torch`** (unmanaged on PyPI — supply-chain risk), and never combine public PyPI with `--extra-index-url` pointing at private registries. Acts as the KV-cache / Prefill-Decode connector for **`llm-d 1.1`**, **`vLLM-TorchTPU`**, and **`SGLang-TorchTPU`**, and provides **RL trainer-to-sampler weight synchronization** with automatic tile-aware strided resharding for **Pathways** and multi-controller JAX (**McJAX**) pipelines.
 
 ### 2.5 Distributed Inference Control Plane: `llm-d 1.1` (`llm-d/llm-d`)
 
 Entered **CNCF Sandbox in October 2026** and shipped **`llm-d 1.1` (`v1.1.0`) in December 2026** (`https://github.com/llm-d/llm-d`) as the Kubernetes-native distributed inference control plane unifying **NVIDIA/AMD/Intel GPUs and Cloud TPUs** over **vLLM** and **SGLang**:
-- **Prefix- & QoS-Aware Admission (`GKE Inference Gateway`, `prefix-cache-aware-admitter`, `qos-contract`, `p2p-syncer`)**: Routes requests to replicas holding warm KV prefixes or active agent sessions while enforcing per-tier QoS contracts -- delivering **>85% median TTFT cut** and **2.4x total throughput** on Ironwood agentic coding workloads compared to a plain Kubernetes Service.
+- **Prefix- & QoS-Aware Admission (`GKE Inference Gateway`, `prefix-cache-aware-admitter`, `qos-contract`, `p2p-syncer`)**: Routes requests to replicas holding warm KV prefixes or active agent sessions while enforcing per-tier QoS contracts on Ironwood and GPU clusters.
 - **Upstream gRPC Disaggregated Pools (`DisaggregatedSet` on `LeaderWorkerSet` / LWS)**: Separates **Encode**, **Prefill**, and **Decode** (`E/P/D`) pools over upstream vLLM/SGLang gRPC protocols with **graduated token-aware + uncached-concurrency P/D autoscaling** and **Multi-Cluster Hub Routing**.
 - **Agent Substrate / ThunderAgent & Multi-Tier KV Offload**: Coordinates multi-turn agentic KV persistence across vLLM `OffloadingConnector` / Mooncake, SGLang `HiCache`, and **`TPU Sync`** (Host DRAM, SSD, Managed Lustre), while **`llm-d-async-processor`** executes priority-gated offline/batch inference in cluster slack capacity.
-- **Cooperative Time-Slicing for RL**: Interleaves async inference into RL rollout and weight-update idle bubbles across TPUs/GPUs, lifting aggregate accelerator duty cycle from **~40% to >70%** without impacting training convergence; pair with **GKE Agent Sandbox (GA)** + RL orchestration SDK and **OpenRL (CNCF Sandbox)** for agentic RL loops.
+- **Cooperative Time-Slicing for RL**: Interleaves async inference into RL rollout and weight-update idle bubbles across TPUs/GPUs without impacting training convergence; pair with **GKE Agent Sandbox (GA)** + RL orchestration SDK and **OpenRL (CNCF Sandbox)** for agentic RL loops.
 
 ---
 
@@ -95,10 +93,10 @@ For models without token-by-token KV-cache scheduling -- such as **recommender s
 
 1. **`xla-saved-model` (`pip install xla-saved-model`, evolved from `orbax.export`)**:
    - Serializes the compiled JAX computation graph natively as **StableHLO** (via `jax.export`) -- zero TensorFlow graph translation -- and stores model parameters in **TensorStore** (with OCDBT sharding for large models) for parallel, direct-to-device loading.
-   - Ships `xsm-cli` and `xla_saved_model_runner` for local bundle inspection and smoke testing. *(Note: `xla-saved-model 0.0.13` currently caps its optional test extra at `jax<0.12.2`; verify constraints if exporting inside a `jax==0.12.2` virtualenv.)*
-2. **XLA Serving Engine (XSE, open-sourced Nov 2026; evolved from Neptune Serving Engine / NSE)**:
-   - Deploys as a prebuilt **Python-free C++ container** (`us-docker.pkg.dev/xla-serving-engine/xla-serving/*`) executing directly on **PJRT** (single-host or multi-host TPU/GPU/CPU).
-   - Provides built-in dynamic batching, model warmup, ahead-of-time compilation, `CompositeProcessor` host pre/post-processing, multi-version hot-swap, and low-jitter tail latency.
+   - Ships `xsm-cli` for bundle inspection and **`xla-saved-model-runner`** (`from xla_saved_model_runner import model_runner; model_runner.ModelRunner(...)`) for local in-process CPU verification through the C++ `Interpreter`. *(Note: `xla-saved-model 0.0.13` core allows `jax>=0.4.35`, while its `[test]` extra temporarily pins `jax<0.12.2` because `flax 0.12.12` imported a private JAX symbol removed in `jax 0.12.2`.)*
+2. **XLA Serving Engine (`XSE`, `openxla/xla-serving`, open-sourced Nov 2026)**:
+   - Deploys as a prebuilt **Python-free C++ container** (`us-docker.pkg.dev/xla-serving-engine/xla-serving/*`) executing directly on **PJRT** (single-host or multi-host TPU/GPU/CPU), or embeds directly into external C++ services via **`xla_serving::Interpreter`** (`Interpreter::Create`, `RunWithMapReturn`, `RunAsyncWithMapReturn`).
+   - Provides built-in dynamic batching, model warmup, ahead-of-time compilation, `CompositeProcessor` host pre/post-processing, multi-version hot-swap, built-in XProf profiling on **`--xprof_port=8888`**, and low-jitter tail latency. Keep exporter wheels and server containers aligned: if an exporter wheel is newer than the server container, startup exits with `Orchestration: only mime type ... is supported, but got ...`.
 3. **Standalone Native Binaries (`Direct PJRT C API` vs. `IREE`)**:
    - Use **Direct PJRT C API** (`dlopen` -> `GetPjRtApi()`) when deploying onto known server TPU/CUDA/ROCm hosts where 100% XLA/Pallas custom-call parity matters and bundling a 100MB+ PJRT plugin `.so` is acceptable.
    - Use **IREE** (`jax.export` StableHLO -> `iree-compile` `.vmfb` / static C lib + `iree/runtime/api.h`) when you need a **sub-10MB compiler-free pure-C runtime**, **CUDA-free cross-vendor GPU portability** (Vulkan, Metal, ROCm, CPU), or `dlopen`-free static linking. See the full pros/cons matrix in [export-stablehlo-pythonless.md](export-stablehlo-pythonless.md).
@@ -134,7 +132,7 @@ xsm.save(
 ## 4. Edge, Desktop & On-Device Deployment: `LiteRT 2.5+` (`ML Drift`) vs. `IREE`
 
 Choose between **LiteRT** and **IREE** based on hardware delegates vs. StableHLO graph generality:
-- **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)**: Best when targeting **Android/iOS/Web (`LiteRT.js`)** with static-range INT4/INT8 operator fusion, **`ML Drift`** mobile/browser GPUs (`google-ai-edge/ml-drift`: OpenGL ES, OpenCL, Metal, WebGPU), smartphone vendor NPUs (Qualcomm, MediaTek, Google Tensor, Core ML), and **Google AI Edge Portal** device-farm benchmarking. *Watchout*: `.tflite` FlatBuffer lowering can reject FFT/STFT, intricate `lax.scan`/`while_loop`, or SciML ops.
+- **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)**: Best when targeting **Android/iOS/Web (`LiteRT.js`)** with static-range INT4/INT8 operator fusion, **`ML Drift`** mobile/browser GPUs (`google-ai-edge/ml-drift`: OpenGL ES, OpenCL, Metal, WebGPU), smartphone vendor NPUs (Qualcomm, MediaTek, Google Tensor, Core ML), and **Google AI Edge Portal** device-farm benchmarking. *Watchout*: `.tflite` FlatBuffer lowering can reject FFT/STFT, intricate `lax.scan`/`while_loop`, or SciML ops. *(Note: PyPI `ai-edge-torch` is deprecated/renamed to `litert-torch`; JAX edge paths use `ai-edge-litert` / `ai_edge_jax`.)*
 - **`jax.export` (StableHLO) -> IREE (`iree-compile` + `iree-runtime`)**: Best when `.tflite` lowering fails on rich StableHLO control-flow/FFT/SciML graphs, when shipping lightweight **Vulkan / Metal / AMD ROCm / CPU** single-file binaries without CUDA or 100MB+ PJRT plugins, or when static-linking (`.a` / `emitc`) into bare-metal, RTOS, or RISC-V targets (*tradeoff*: no turnkey smartphone vendor-NPU delegates or Cloud TPU support).
 
 ```python

@@ -43,11 +43,14 @@ def disallow_implicit_transfers():
 Run `pytest` in CI together with `Pyrefly`, `Ruff`, and `jaxtyping`'s import hook so annotated functions are shape/dtype-checked without cluttering production modules with decorators:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 ruff check .
-PYTHONDONTWRITEBYTECODE=1 pyrefly check
-JAX_NUM_CPU_DEVICES=8 PYTHONDONTWRITEBYTECODE=1 \
-  pytest --jaxtyping-packages=my_pkg,beartype.beartype
+ruff check .
+pyrefly check
+JAX_NUM_CPU_DEVICES=8 pytest --jaxtyping-packages=my_pkg,beartype.beartype
 ```
+
+**CI Dependency & Type-Checker Notes (`0.12.2+`):**
+- **Pyrefly is non-SemVer**: Pin `pyrefly` explicitly in CI (or run `pyrefly suppress` on upgrades). Experimental `@static_jaxtyping` lives in `pyrefly-shape-extensions` (`from shape_extensions import static_jaxtyping`, never `from jaxtyping import static_jaxtyping`).
+- **Packaging (`DEPS-005` / `DEPS-006`)**: `jax>=0.12.2` requires `ml_dtypes>=0.7.0` (`INFO` if below floor) and drops `scipy` as a mandatory runtime dependency — if your code or tests import `scipy` or `jax.experimental.sparse.linalg`, declare `scipy` explicitly (`DEPS-006`, `WARNING`), whereas `jax.scipy` runs without `scipy`.
 
 ### 1.2 Testing Multiple Device Counts via Subprocess Isolation
 
@@ -85,13 +88,14 @@ def run_in_fresh_topology(num_devices: int, snippet: str) -> None:
 | `jax.debug_key_reuse(True)` | Passing the same typed `jax.random.key` to two stochastic ops without `split` | Works with typed keys (`jax.random.key`); legacy `PRNGKey` bypasses key-dtype safety. |
 | `jax.numpy_rank_promotion("raise")` | Accidental `(B, 1) + (B,)` broadcasting turning loss vectors into `(B, B)` matrices | Use explicit `None` / `jnp.expand_dims` or `jnp.einsum` instead of implicit rank promotion. |
 | `jax.numpy_dtype_promotion("strict")` | Silent mixed-precision promotion (e.g., `bfloat16 + float32` widening an entire activation tensor) | Allows matching real/complex pairs (`float32` + `complex64`) in JAX `0.12.2+`; cast mixed floats explicitly. |
-| `jax.transfer_guard("disallow")` | Implicit host<->device transfers (`print(arr)`, NumPy array passed directly to `jit` without `device_put`) | Explicit `jax.device_put` and `jax.device_get` remain allowed. |
+| `jax.transfer_guard("disallow")` | Implicit host<->device transfers (`print(arr)`, NumPy array passed directly to `jit` without `device_put`) | Explicit `jax.device_put`, `jax.copy_to_host_async`, and `jax.device_get` remain allowed. |
+| `jax.thread_guard()` | Cross-thread device enqueue races in multi-controller / Python `3.14t` free-threaded runs | JAX `0.12.2` also fixed free-threaded `jaxlib` cache races on Python `3.14t`. |
 
 ---
 
 ## 3. Precision-Stratified Numerical Tolerance Matrix
 
-XLA fuses multiply-adds, reorders reductions across Shardy shards, and uses lower-mantissa MXU/TensorCore accumulators. Never hardcode `1e-7` for low-precision tests:
+XLA fuses multiply-adds, reorders reductions across Shardy shards, and uses lower-mantissa MXU/TensorCore accumulators. Never hardcode `1e-7` for low-precision tests (and on TPU, pin `jax>=0.12.2` for the `eigh` `>256` rows fix; avoid deprecated `jnp.linalg.qr(..., mode="full")` and high-dim `jnp.dot` flagged by `API-021`/`API-022`, `WARNING`):
 
 | Precision / Comparison | Typical `rtol` | Typical `atol` | Additional Verification Rule |
 | :--- | :--- | :--- | :--- |
@@ -126,7 +130,7 @@ class LayerVariantsTest(chex.TestCase):
     assert jnp.all(jnp.isfinite(out))
 ```
 
-When guarding against accidental re-tracing across batches, keep `@jax.jit` **outermost**:
+When guarding against accidental re-tracing across batches, keep `@jax.jit` **outermost** (`IDIOM-003`, `WARNING` decorator ordering error; also keep non-shape/non-branch scalar `float`s dynamic, `IDIOM-010`, `WARNING`):
 
 ```python
 # Correct: counts XLA traces (second call with identical shape/dtype/sharding reuses cache)
@@ -135,7 +139,7 @@ step_fn = jax.jit(chex.assert_max_traces(raw_step_fn, n=1))
 
 ### 4.2 Custom Derivative Testing (`check_grads`, `check_jvp`, `check_vjp`)
 
-Whenever you author a `@jax.custom_jvp`, `@jax.custom_vjp`, or `jax.experimental.hijax.HiPrim` rule, test **both** analytical JVP/VJP consistency and `float64` finite differences:
+Whenever you author a `@jax.custom_jvp`, `@jax.custom_vjp` (fully supported for standard derivatives), or experimental `jax.experimental.hijax.HiPrim` rule, test **both** analytical JVP/VJP consistency and `float64` finite differences:
 
 ```python
 import jax
@@ -182,7 +186,7 @@ def test_stable_logsumexp_eager_vs_jit(arr: np.ndarray):
 
 ## 5. Testing Pallas TPU/GPU Kernels on CPU CI (`interpret=True`)
 
-You do **not** need a Cloud TPU or Hopper/Blackwell GPU in GitHub Actions to unit-test Pallas tiling, `BlockSpec` index maps, masking, and scratch-buffer logic. Passing `interpret=True` runs `pl.pallas_call` (and `pl.enable_debug_checks(True)` validates runtime bounds) on CPU in pure Python/NumPy:
+You do **not** need a Cloud TPU or Hopper/Blackwell GPU in GitHub Actions to unit-test Pallas tiling, `BlockSpec` index maps, masking, and scratch-buffer logic. Passing `interpret=True` runs `pl.pallas_call` (and `pl.enable_debug_checks(True)` validates runtime bounds) on CPU in pure Python/NumPy (note `jax.experimental.pallas.ops` stays under `experimental`; `jax.pallas.ops` does not exist):
 
 ```python
 from functools import partial
@@ -304,14 +308,14 @@ Code reviews across real-world JAX + native PJRT/Edge repositories repeatedly un
 1. **Dead-Input / Zero-Arg CLI `"Usage:"` Subprocess Mirages (`must` blocker)**:
    - **Trap**: Constructing an adversarial or golden artifact in `pytest` (e.g., a malformed `.safetensors` / StableHLO header with an oversized length or a golden batch) and then invoking a native binary with **zero arguments**, asserting `"Usage:" in res.stderr` (`returncode == 1`) because full inference requires an accelerator PJRT plugin. The target parser never executes a single line.
    - **Fix**: Every constructed fixture **must** be passed to the target function or native parser (via a plugin-free `--check-artifacts` / CPU-PJRT validation subcommand or native unit test target), asserting the specific parser error message and non-usage failure exit code.
-2. **Silent 1-CPU Sharding Degeneration & Shape-Only Assertions (`IDIOM-009`)**:
+2. **Silent 1-CPU Sharding Degeneration & Shape-Only Assertions (`IDIOM-009`, `WARNING`)**:
    - **Trap**: Documenting `XLA_FLAGS="--xla_force_host_platform_device_count=..."` only in `README.md` without `tests/conftest.py`, and asserting only `out.shape == expected` or `jnp.all(jnp.isfinite(out))`. Bare `pytest` silently runs on 1 CPU device, turning `NamedSharding`, `psum`, and `all_gather` into identity no-ops.
    - **Fix**: Set `jax.config.update("jax_num_cpu_devices", 8)` at the top of `tests/conftest.py`, assert `jax.device_count() > 1` inside distributed tests, and assert `chex.assert_trees_all_close(y_1dev, y_sharded)`.
-3. **Half-Wired `jaxtyping`, Ruff Conflicts & `# noqa: F821` Suppressions (`IDIOM-004`, `IDIOM-007`, `IDIOM-008`, `IDIOM-012`)**:
-   - **Trap**: Installing `beartype` and decorating one entrypoint with `@jaxtyped` while omitting `--jaxtyping-packages`, leaving sibling modules unchecked, keeping `from __future__ import annotations` (or Ruff `FA`) enabled, or silencing 1D shapes with `# noqa: F821` (e.g., `Float[Array, "seq"]  # noqa: F821`).
-   - **Fix**: Configure `addopts = "--jaxtyping-packages=my_pkg,beartype.beartype"` in `[tool.pytest.ini_options]`, remove `from __future__ import annotations` across `jaxtyping`-checked packages, set `ignore = ["F722", "E731", "E741"]` (with `FA` disabled) in `[tool.ruff.lint]`, and write leading-space 1D axis strings (`Float[Array, " seq"]`).
-4. **Non-Atomic Checkpoint Sidecars, Inverted Grain Batching & Missing `x64` `check_grads` (`IDIOM-011`)**:
-   - **Trap**: Writing Grain iterator state to a separate JSON sidecar file outside `Orbax v1` (or mixing `ds.batch(...).to_iter_dataset()` with `ds.to_iter_dataset().batch(...)` across worker/thread modes), testing same-mesh save/load smoke checks only, and skipping `check_grads` on `@jax.custom_vjp`, PDE/SciML integrators, spatial interpolation, or custom loss ops.
+3. **Half-Wired `jaxtyping`, Invalid `static_jaxtyping`, Ruff Conflicts & `# noqa: F821` (`IDIOM-004` `WARNING`, `IDIOM-007` `WARNING`/`INFO`, `IDIOM-008` `INFO`, `IDIOM-012` `WARNING`/`INFO`)**:
+   - **Trap**: Installing `beartype` and decorating one entrypoint with `@jaxtyped` while omitting `--jaxtyping-packages`, leaving sibling modules unchecked (`IDIOM-007` `INFO`), importing `from jaxtyping import static_jaxtyping` (`IDIOM-007` `WARNING`, raises `ImportError`), keeping `from __future__ import annotations` (`IDIOM-004` `WARNING`) or Ruff `FA` (`IDIOM-012` `WARNING`) enabled, or silencing 1D shapes with `# noqa: F821` (`IDIOM-008` `INFO`).
+   - **Fix**: Configure `addopts = "--jaxtyping-packages=my_pkg,beartype.beartype"` in `[tool.pytest.ini_options]` (or experimental `from shape_extensions import static_jaxtyping` from `pyrefly-shape-extensions` with pinned non-SemVer `Pyrefly`), remove `from __future__ import annotations` across `jaxtyping`-checked packages, set `ignore = ["F722", "E731", "E741"]` (with `FA` disabled) in `[tool.ruff.lint]`, and write leading-space 1D axis strings (`Float[Array, " seq"]`).
+4. **Non-Atomic Checkpoint Sidecars, Inverted Grain Batching & Missing `x64` `check_grads` (`IDIOM-011`, `INFO`; `API-019`, `INFO`)**:
+   - **Trap**: Writing Grain iterator state to a separate JSON sidecar file outside `Orbax v1` (or mixing `ds.batch(...).to_iter_dataset()` with `ds.to_iter_dataset().batch(...)` across worker/thread modes, or keeping legacy Orbax v0 checkpointers `API-019`), testing same-mesh save/load smoke checks only, and skipping `check_grads` on `@jax.custom_vjp`, PDE/SciML integrators, spatial interpolation, or custom loss ops.
    - **Fix**: Standardize on `MapDataset.to_iter_dataset().batch(...)` (`IDIOM-011`), save model state and `grain.DatasetIterator` atomically via `ckptr.save_checkpointables_async(step, {"state": state, "data": data_iter})`, verify 2+2-step resharded (`mesh_a -> mesh_b`) resume parity using `jax.ShapeDtypeStruct` abstract targets, and run `with jax.enable_x64(True): check_grads(...)`.
 5. **Untested Python-Free Native Host Helpers (`J-FFI-BOUNDARY`)**:
    - **Trap**: Re-implementing pre/post-processing (e.g., positional IDs, sampling/Top-K filtering, media normalization, or `.safetensors` loaders) inside C++/Rust/Go/Edge runners without direct unit parity tests against Python JAX/NumPy references.

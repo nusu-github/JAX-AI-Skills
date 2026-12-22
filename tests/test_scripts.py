@@ -203,6 +203,44 @@ class TestScriptMetadata(unittest.TestCase):
                 )
         self.assertGreater(checked, 0)
 
+    def test_r2_modern_standards_budget_and_portable_templates(self) -> None:
+        rules_file = REPO_ROOT / "rules" / "jax-modern-standards.md"
+        self.assertTrue(rules_file.is_file(), f"Missing {rules_file}")
+        rules_text = rules_file.read_text(encoding="utf-8")
+        rules_bytes = len(rules_text.encode("utf-8"))
+        rules_words = len(rules_text.split())
+        self.assertLessEqual(
+            rules_bytes,
+            3500,
+            f"rules/jax-modern-standards.md too large: {rules_bytes} bytes",
+        )
+        self.assertLessEqual(
+            rules_words,
+            650,
+            f"rules/jax-modern-standards.md too wordy: {rules_words} words",
+        )
+        self.assertIsNone(CJK_RE.search(rules_text))
+
+        templates_file = (
+            REPO_ROOT
+            / "skills"
+            / "jax-advisor"
+            / "references"
+            / "portable-routing-templates.md"
+        )
+        self.assertTrue(templates_file.is_file(), f"Missing {templates_file}")
+        templates_text = templates_file.read_text(encoding="utf-8")
+        for expected in (
+            "CLAUDE.md",
+            ".cursor/rules/jax-advisor.mdc",
+            "AGENTS.md",
+            "GEMINI.md",
+            "DEPS-001..006",
+            "API-001..022",
+            "IDIOM-001..012",
+        ):
+            self.assertIn(expected, templates_text)
+
 
 class TestValidatePlugin(unittest.TestCase):
     def test_help_flag(self) -> None:
@@ -833,6 +871,8 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertIn("ppermute", recs_by_rule["API-014"])
             self.assertIn("jax_embedded_constants_max_bytes", recs_by_rule["API-015"])
             self.assertIn("__future__", recs_by_rule["IDIOM-004"])
+            idiom_004_hits = [f for f in data["findings"] if f["rule_id"] == "IDIOM-004"]
+            self.assertTrue(all(f["severity"] == "warning" for f in idiom_004_hits))
 
     def test_idiom_rules_positive_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -879,17 +919,17 @@ class TestAuditJaxProject(unittest.TestCase):
 
             by_line = {(f["rule_id"], f["line"]): f for f in data["findings"]}
             expected = {
-                ("IDIOM-001", 13): "warning",  # print(x)
-                ("IDIOM-001", 14): "warning",  # x.item()
-                ("IDIOM-001", 15): "warning",  # jax.block_until_ready(x)
-                ("IDIOM-001", 16): "warning",  # x.block_until_ready()
-                ("IDIOM-002", 17): "warning",  # np.random.normal(...)
-                ("IDIOM-002", 18): "warning",  # random.random()
-                ("IDIOM-001", 23): "warning",  # @nnx.jit y.item()
-                ("IDIOM-001", 27): "warning",  # @eqx.filter_jit z.block_until_ready()
-                ("IDIOM-003", 29): "info",     # @jaxtyped above @jax.jit
-                ("IDIOM-003", 34): "info",     # @jaxtyping.jaxtyped above @partial(jax.jit, ...)
-                ("IDIOM-001", 37): "warning",  # print(n) inside @partial(jax.jit, ...)
+                ("IDIOM-001", 13): "error",    # print(x)
+                ("IDIOM-001", 14): "error",    # x.item()
+                ("IDIOM-001", 15): "error",    # jax.block_until_ready(x)
+                ("IDIOM-001", 16): "error",    # x.block_until_ready()
+                ("IDIOM-002", 17): "error",    # np.random.normal(...)
+                ("IDIOM-002", 18): "error",    # random.random()
+                ("IDIOM-001", 23): "error",    # @nnx.jit y.item()
+                ("IDIOM-001", 27): "error",    # @eqx.filter_jit z.block_until_ready()
+                ("IDIOM-003", 29): "warning",  # @jaxtyped above @jax.jit
+                ("IDIOM-003", 34): "warning",  # @jaxtyping.jaxtyped above @partial(jax.jit, ...)
+                ("IDIOM-001", 37): "error",    # print(n) inside @partial(jax.jit, ...)
             }
             self.assertEqual(set(by_line.keys()), set(expected.keys()), data["findings"])
             for key, sev in expected.items():
@@ -1117,7 +1157,7 @@ class TestAuditJaxProject(unittest.TestCase):
             got = {(f["rule_id"], f["file"], f["line"]): f for f in data["findings"]}
             expected = {
                 ("IDIOM-007", "pyproject.toml", 6): "info",
-                ("IDIOM-001", "_steps.py", 8): "warning",
+                ("IDIOM-001", "_steps.py", 8): "error",
                 ("IDIOM-005", "_steps.py", 12): "warning",
                 ("IDIOM-006", "_trainer.py", 8): "info",
             }
@@ -1237,10 +1277,10 @@ class TestAuditJaxProject(unittest.TestCase):
                 ("DEPS-005", "pyproject.toml", 7): "info",   # grain>=0.2.18
                 ("DEPS-005", "pyproject.toml", 8): "info",   # beartype>=0.20
                 ("DEPS-005", "pyproject.toml", 9): "info",   # ai-edge-litert>=2.3.0
-                ("IDIOM-004", "src/wedetect_jax/eval/coco_eval.py", 1): "info",
+                ("IDIOM-004", "src/wedetect_jax/eval/coco_eval.py", 1): "warning",
                 ("IDIOM-007", "src/wedetect_jax/types.py", 1): "info",
                 ("IDIOM-008", "src/wedetect_jax/types.py", 3): "info",
-                ("IDIOM-009", "tests/test_invariants.py", 5): "info",
+                ("IDIOM-009", "tests/test_invariants.py", 5): "warning",
             }
             self.assertEqual(set(by_key.keys()), set(expected.keys()), data["findings"])
             for key, sev in expected.items():
@@ -1516,6 +1556,307 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertNotIn("DEPS-005", fixed_rules)
             self.assertNotIn("IDIOM-012", fixed_rules)
 
+    def test_r3_deps_002_005_006_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. DEPS-002 retired/unmanaged packages (manifests + Python imports) and DEPS-005 ml-dtypes
+            repo = Path(tmp) / "deps_checks"
+            repo.mkdir()
+            (repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "r3-deps-audit"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "tpu-raiden-jax>=0.1.0",\n'
+                '  "ai-edge-torch>=0.7.0",\n'
+                '  "ml-dtypes<0.7.0",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (repo / "requirements-extra.txt").write_text(
+                "tpu-raiden-torch>=0.1.0\nml_dtypes>=0.5.0\n",
+                encoding="utf-8",
+            )
+            (repo / "imports.py").write_text(
+                "import tpu_raiden_jax\n"
+                "from tpu_raiden_torch import sync\n"
+                "import ai_edge_torch\n",
+                encoding="utf-8",
+            )
+            res = run_cli(AUDIT_SCRIPT, str(repo), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            deps_002 = [f for f in data["findings"] if f["rule_id"] == "DEPS-002"]
+            self.assertEqual(len(deps_002), 6, deps_002)
+            self.assertTrue(all(f["severity"] == "error" for f in deps_002))
+            deps_002_matches = " | ".join(f["match"] for f in deps_002)
+            for token in (
+                "tpu-raiden-jax",
+                "tpu-raiden-torch",
+                "ai-edge-torch",
+                "tpu_raiden_jax",
+                "tpu_raiden_torch",
+                "ai_edge_torch",
+            ):
+                self.assertIn(token, deps_002_matches)
+            self.assertIn("tpu-sync-jax", deps_002[0]["recommendation"])
+            self.assertIn("litert-torch", deps_002[0]["recommendation"])
+
+            deps_005 = [f for f in data["findings"] if f["rule_id"] == "DEPS-005"]
+            self.assertEqual(len(deps_005), 2, deps_005)
+            self.assertTrue(all(f["severity"] == "info" for f in deps_005))
+            self.assertIn("ml-dtypes>=0.7.0", deps_005[0]["recommendation"])
+            self.assertIn("eigh", deps_005[0]["recommendation"])
+            self.assertIn(">256 rows", deps_005[0]["recommendation"])
+
+            # 2. DEPS-006 positive: jax>=0.12.2 without scipy + runtime scipy / sparse.linalg
+            scipy_missing = Path(tmp) / "scipy_missing"
+            scipy_missing.mkdir()
+            (scipy_missing / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "scipy-missing"\n'
+                'version = "0.1.0"\n'
+                'dependencies = ["jax>=0.12.2", "ml-dtypes>=0.7.0"]\n',
+                encoding="utf-8",
+            )
+            (scipy_missing / "solver.py").write_text(
+                "import scipy\n"
+                "from scipy import linalg\n"
+                "import jax.experimental.sparse.linalg\n"
+                "from jax.experimental.sparse import linalg as sp_linalg\n"
+                "from jax.experimental import sparse\n\n"
+                "def solve(mat, vec):\n"
+                "    _ = sparse.linalg.cg(mat, vec)\n"
+                "    return sp_linalg.cg(mat, vec)\n",
+                encoding="utf-8",
+            )
+            res_006 = run_cli(AUDIT_SCRIPT, str(scipy_missing), "--json")
+            self.assertEqual(res_006.returncode, 0, res_006.stderr)
+            data_006 = json.loads(res_006.stdout)
+            deps_006 = [f for f in data_006["findings"] if f["rule_id"] == "DEPS-006"]
+            self.assertEqual(
+                [f["line"] for f in deps_006],
+                [1, 2, 3, 4, 8, 9],
+                data_006["findings"],
+            )
+            self.assertTrue(all(f["severity"] == "warning" for f in deps_006))
+
+            # 3. DEPS-006 negative: scipy declared -> 0 findings
+            scipy_declared = Path(tmp) / "scipy_declared"
+            scipy_declared.mkdir()
+            (scipy_declared / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "scipy-ok"\n'
+                'version = "0.1.0"\n'
+                'dependencies = ["jax>=0.12.2", "scipy>=1.14", "ml-dtypes>=0.7.0"]\n',
+                encoding="utf-8",
+            )
+            (scipy_declared / "solver.py").write_text(
+                "import scipy\nfrom jax.experimental.sparse import linalg\n",
+                encoding="utf-8",
+            )
+            res_ok = run_cli(AUDIT_SCRIPT, str(scipy_declared), "--json")
+            self.assertEqual(json.loads(res_ok.stdout)["findings"], [])
+
+            # 4. DEPS-006 negative: jax.scipy.special & TYPE_CHECKING scipy without scipy dep -> 0
+            jax_scipy_only = Path(tmp) / "jax_scipy_only"
+            jax_scipy_only.mkdir()
+            (jax_scipy_only / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "jax-scipy-ok"\n'
+                'version = "0.1.0"\n'
+                'dependencies = ["jax>=0.12.2"]\n',
+                encoding="utf-8",
+            )
+            (jax_scipy_only / "ops.py").write_text(
+                "from typing import TYPE_CHECKING\n"
+                "import jax.scipy.special as jsp\n\n"
+                "if TYPE_CHECKING:\n"
+                "    import scipy\n"
+                "    from jax.experimental.sparse import linalg\n\n"
+                "def fn(x):\n"
+                "    return jsp.erf(x)\n",
+                encoding="utf-8",
+            )
+            res_jsp = run_cli(AUDIT_SCRIPT, str(jax_scipy_only), "--json")
+            self.assertEqual(json.loads(res_jsp.stdout)["findings"], [])
+
+            # 5. DEPS-006 PEP 440 cap checks (~= and == wildcard vs capped < 0.12.2)
+            for idx, jax_spec in enumerate(
+                ("jax~=0.12.0", "jax~=0.12.1", "jax==0.12.*")
+            ):
+                modern_jax = Path(tmp) / f"modern_spec_{idx}"
+                modern_jax.mkdir()
+                (modern_jax / "requirements.txt").write_text(
+                    f"{jax_spec}\n", encoding="utf-8"
+                )
+                (modern_jax / "use_scipy.py").write_text(
+                    "import scipy\n", encoding="utf-8"
+                )
+                res_mod = run_cli(AUDIT_SCRIPT, str(modern_jax), "--json")
+                self.assertEqual(res_mod.returncode, 0, res_mod.stderr)
+                mod_006 = [
+                    f
+                    for f in json.loads(res_mod.stdout)["findings"]
+                    if f["rule_id"] == "DEPS-006"
+                ]
+                self.assertEqual(len(mod_006), 1, (jax_spec, mod_006))
+                self.assertEqual(mod_006[0]["severity"], "warning")
+
+            for idx, jax_spec in enumerate(
+                (
+                    "jax<0.12.2",
+                    "jax==0.8.0",
+                    "jax~=0.11.0",
+                    "jax~=0.12.1.0",
+                    "jax==0.11.*",
+                )
+            ):
+                legacy_jax = Path(tmp) / f"legacy_spec_{idx}"
+                legacy_jax.mkdir()
+                (legacy_jax / "requirements.txt").write_text(
+                    f"{jax_spec}\n", encoding="utf-8"
+                )
+                (legacy_jax / "use_scipy.py").write_text(
+                    "import scipy\n", encoding="utf-8"
+                )
+                res_leg = run_cli(AUDIT_SCRIPT, str(legacy_jax), "--json")
+                self.assertEqual(res_leg.returncode, 0, res_leg.stderr)
+                leg_rules = [
+                    f["rule_id"] for f in json.loads(res_leg.stdout)["findings"]
+                ]
+                self.assertNotIn("DEPS-006", leg_rules, (jax_spec, leg_rules))
+
+    def test_r3_api_003_exclusion_021_022_and_static_jaxtyping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. API-003 exclusion for jax.experimental.pallas.ops, plus API-021 and API-022
+            mod_py = Path(tmp) / "jax_0122_checks.py"
+            mod_py.write_text(
+                "import jax\n"
+                "import jax.numpy as jnp\n"
+                "from jax.experimental import pallas as pl_exp\n"
+                "from jax.experimental.pallas import ops as pl_ops\n"
+                "import jax.experimental.pallas.ops.tpu.splash_attention as splash\n"
+                "from jaxtyping import Array, Float\n\n"
+                "def pallas_and_qr(a, b):\n"
+                "    _ = (pl_exp.pallas_call, pl_ops, splash)\n"
+                "    q1 = jnp.linalg.qr(a, mode='full')\n"
+                "    q2 = jnp.linalg.qr(a, 'full')\n"
+                "    q_ok = jnp.linalg.qr(a, mode='reduced')\n"
+                "    corr_ok = jnp.correlate(a, b, mode='full')\n"
+                "    return q1, q2, q_ok, corr_ok\n\n"
+                "def dot_checks(\n"
+                "    a: Float[Array, 'b 2*k d'],\n"
+                "    b: Float[Array, 'b d m'],\n"
+                "    x: Float[Array, 'm k'],\n"
+                "    w: Float[Array, 'k n'],\n"
+                "    u,\n"
+                "    v,\n"
+                "):\n"
+                "    bad1 = jnp.dot(a, b)\n"
+                "    bad2 = jnp.dot(a=x, b=b)\n"
+                "    bad3 = jnp.dot(jnp.ones((2, 3, 4)), jnp.zeros(shape=[2, 4, 5]))\n"
+                "    r = u.reshape(2, 3, 4)\n"
+                "    bad4 = jnp.dot(x, r)\n"
+                "    r = jnp.ones((2, 3))\n"
+                "    ok_reassigned = jnp.dot(x, r)\n"
+                "    ok_2d = jnp.dot(x, w)\n"
+                "    ok_unknown = jnp.dot(u, v)\n"
+                "    return bad1, bad2, bad3, bad4, ok_reassigned, ok_2d, ok_unknown\n",
+                encoding="utf-8",
+            )
+            res = run_cli(AUDIT_SCRIPT, str(mod_py), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            api_003 = [f for f in data["findings"] if f["rule_id"] == "API-003"]
+            self.assertEqual(
+                [(f["line"], f["severity"]) for f in api_003],
+                [(3, "warning"), (9, "warning")],
+                api_003,
+            )
+
+            api_021 = [f for f in data["findings"] if f["rule_id"] == "API-021"]
+            self.assertEqual(
+                [(f["line"], f["severity"]) for f in api_021],
+                [(10, "warning"), (11, "warning")],
+                api_021,
+            )
+
+            api_022 = [f for f in data["findings"] if f["rule_id"] == "API-022"]
+            self.assertEqual(
+                [(f["line"], f["severity"]) for f in api_022],
+                [(24, "warning"), (25, "warning"), (26, "warning"), (28, "warning")],
+                api_022,
+            )
+
+            # 2. Pure pallas.ops file emits zero findings
+            ops_only_py = Path(tmp) / "pallas_ops_only.py"
+            ops_only_py.write_text(
+                "from jax.experimental.pallas import ops\n"
+                "import jax.experimental.pallas.ops.tpu.splash_attention as sa\n"
+                "_ = (ops, sa)\n",
+                encoding="utf-8",
+            )
+            res_ops = run_cli(AUDIT_SCRIPT, str(ops_only_py), "--json")
+            self.assertEqual(json.loads(res_ops.stdout)["findings"], [])
+
+            # 3. shape_extensions.static_jaxtyping activates jaxtyping (0 IDIOM-007)
+            static_ok_repo = Path(tmp) / "static_jt_ok"
+            static_ok_repo.mkdir()
+            (static_ok_repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "static-jt-ok"\n'
+                'version = "0.1.0"\n'
+                'dependencies = ["jax>=0.12.2", "jaxtyping>=0.3.11", "pyrefly-shape-extensions>=1.5.3"]\n',
+                encoding="utf-8",
+            )
+            (static_ok_repo / "model.py").write_text(
+                "from jaxtyping import Array, Float\n"
+                "from shape_extensions import static_jaxtyping\n\n"
+                "@static_jaxtyping\n"
+                "def step(x: Float[Array, 'b d']) -> Float[Array, 'b d']:\n"
+                "    return x\n",
+                encoding="utf-8",
+            )
+            res_static_ok = run_cli(AUDIT_SCRIPT, str(static_ok_repo), "--json")
+            static_ok_data = json.loads(res_static_ok.stdout)
+            self.assertEqual(static_ok_data["findings"], [])
+            self.assertIn("pyrefly", static_ok_data["modern_signals"])
+
+            # 4. Invalid jaxtyping.static_jaxtyping variants emit IDIOM-007 (warning)
+            invalid_jt_py = Path(tmp) / "invalid_static_jt.py"
+            invalid_jt_py.write_text(
+                "import jaxtyping\n"
+                "import jaxtyping as jt\n"
+                "from jaxtyping import static_jaxtyping\n\n"
+                "@jaxtyping.static_jaxtyping\n"
+                "def f1(x):\n"
+                "    return x\n\n"
+                "@jt.static_jaxtyping\n"
+                "def f2(x):\n"
+                "    return x\n\n"
+                "@static_jaxtyping\n"
+                "def f3(x):\n"
+                "    return x\n",
+                encoding="utf-8",
+            )
+            res_inv = run_cli(AUDIT_SCRIPT, str(invalid_jt_py), "--json")
+            inv_findings = json.loads(res_inv.stdout)["findings"]
+            self.assertEqual(
+                [(f["rule_id"], f["line"], f["severity"]) for f in inv_findings],
+                [
+                    ("IDIOM-007", 3, "warning"),
+                    ("IDIOM-007", 5, "warning"),
+                    ("IDIOM-007", 9, "warning"),
+                ],
+                inv_findings,
+            )
+            self.assertTrue(
+                all("shape_extensions" in f["recommendation"] for f in inv_findings)
+            )
+
 
 def _make_mock_http_response(
     body: bytes, content_type: str = "application/json", charset: str = "utf-8"
@@ -1557,8 +1898,16 @@ class TestFetchJaxDocs(unittest.TestCase):
 
         sources = catalog["sources"]
         changelogs = catalog["changelogs"]
-        self.assertGreater(len(sources), 0)
+        self.assertGreaterEqual(len(sources), 30)
         self.assertGreater(len(changelogs), 0)
+        for new_key in (
+            "xla-serving-docs",
+            "vllm-jax-docs",
+            "tpu-inference-readme",
+            "torchtpu-docs",
+            "jaxtyping-faq",
+        ):
+            self.assertIn(new_key, sources)
 
         seen_source_urls: set[str] = set()
         for key, entry in sources.items():
@@ -1754,7 +2103,13 @@ class TestFetchJaxDocs(unittest.TestCase):
             self.assertIn("Added QtProvider enhancements.", out)
             self.assertNotIn("evil_atom()", out)
 
-        for pkg, expected_hint in (("pytype", "pyrefly"), ("torch-xla", "torch_tpu")):
+        for pkg, expected_hint in (
+            ("pytype", "pyrefly"),
+            ("torch-xla", "torch_tpu"),
+            ("tpu-raiden-jax", "tpu-sync-jax"),
+            ("tpu-raiden-torch", "tpu-sync-torch"),
+            ("ai-edge-torch", "litert-torch"),
+        ):
             dry = run_cli(FETCH_SCRIPT, "--pypi", pkg, "--dry-run")
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertIn("WARNING:", dry.stdout)

@@ -40,7 +40,7 @@ Separate domain math from execution mechanics when porting or writing models. Ex
 | Data-dependent `if`/`else` on arrays | `jax.lax.cond`, `jax.lax.switch`, or `jnp.where` | Avoids `TracerBoolConversionError` inside `@jax.jit` (`must`) |
 | In-place mutation / hidden state / global RNG | Pure fn + `x.at[...].set(v)` or scoped `jax.new_ref`; explicit `jax.random.key` | Avoids aliasing traps and frozen trace-time `random`/`np.random` (`must`) |
 | Dynamic shapes inside loops | Static padding / length bucketing; `jax.export.symbolic_shape` at export | Avoids per-shape recompilation while supporting polymorphic serving |
-| Scalar `float` thresholds/weights in `static_argnames` | Traced scalar `float` arguments (`static_argnames` only for shape/branch `int`/callable) | Prevents XLA recompilation on hyperparameter or threshold sweeps (`IDIOM-010`) |
+| Scalar `float` thresholds/weights in `static_argnames` | Traced scalar `float` arguments (keep `static` only for shape/branch-determining args) | Prevents XLA recompilation on hyperparameter or threshold sweeps (`IDIOM-010`) |
 | Per-step `.item()` / `print()` in `@jit`/hot loops | `jax.debug.callback`, cadence-throttled host reads, or 1-step async prefetch | Preserves asynchronous device dispatch (`IDIOM-001`, `IDIOM-006`, `must`) |
 | Manual `DataLoader` + DDP rank plumbing | **Grain** (`to_iter_dataset().batch()`, `IDIOM-011`) + global `NamedSharding` / **Shardy** | Gives deterministic checkpoint replay and compiler-managed collectives |
 
@@ -67,7 +67,7 @@ Keep domain math and numerical algorithms in JAX/StableHLO or a standalone PJRT-
 
 1. **Typed PyTrees & `AxisType.Explicit`**: Model structured state as typed PyTrees (`nnx.Module`, `equinox.Module`, `flax.struct.dataclass`, or `NamedTuple`) rather than raw dicts. Validate layouts with `jax.eval_shape` and `AxisType.Explicit` meshes so `jax.typeof(x).sharding` catches silent all-gathers at trace time.
 2. **Layer 1 — Static Structural Type Checking (`Pyrefly` Default; Never Archived `pytype`)**:
-   - **`Pyrefly` (`pyrefly>=1.5`, Default)**: Standard static checker adopted upstream across `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`, with optional `@static_jaxtyping` static tensor-shape inference. Always configure `[tool.pyrefly]` explicitly so CLI runs do not fall back to a minimal unconfigured preset.
+   - **`Pyrefly` (`pyrefly>=1.5`, Default)**: Standard static checker adopted upstream across `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`. Note that `Pyrefly` **does not follow strict SemVer** (minor releases may introduce new type errors or breaking changes — pin explicitly or use `pyrefly suppress` on upgrades). Experimental `@static_jaxtyping` (Pyrefly 1.4.0+, supporting only a subset of `jaxtyping` syntax without dtype refinement, full dimension expressions, PyTree annotations, or broadcast semantics) ships in the separate **`pyrefly-shape-extensions`** package (`from shape_extensions import static_jaxtyping`, **never** `from jaxtyping import static_jaxtyping`). Always configure `[tool.pyrefly]` explicitly so CLI runs do not fall back to a minimal unconfigured preset.
    - **Contextual Alternatives**: Use **`Pyright` / `basedpyright`** for **Equinox / SciML** codebases (setting `reportIncompatibleVariableOverride = false` for `eqx.AbstractVar`), or **`ty` (`ty>=1.5`)** when standardizing on an all-Astral `uv` + `ruff` + `ty` stack or incremental CI baselines (`ty check --update-baseline`). Never use **`pytype`** (archived March 2026, frozen at `2024.10.11`, Python `<=3.12`).
 3. **Layer 2 — Trace-Time / Test-Time Shape & Dtype Checking (`jaxtyping` + `beartype`)**:
    - Prefer `pytest --jaxtyping-packages=<pkg>,beartype.beartype` (or `install_import_hook`) in test suites for zero-overhead package-wide checks (avoid leaving sibling modules unchecked when only one module uses `@jaxtyped`, `IDIOM-007`). When decorating compiled boundaries directly, place `@jax.jit` **outermost above** `@jaxtyped(typechecker=beartype)` and `@chex.assert_max_traces(...)` (`must` so checks and trace counters run at trace time rather than every call, `IDIOM-003`), and **must** omit `from __future__ import annotations` across `jaxtyping`-checked packages (`IDIOM-004`).
@@ -197,7 +197,7 @@ Capture traces first with **XProf** (<1% TPU overhead), **GKE Managed XProf** (l
 
 **Why:** Per-step host reads stall asynchronous device dispatch, while bare `print()` inside `@jit` runs once at trace time and logs tracer metadata instead of values.
 
-Never call `.item()`, `float()`, `np.asarray()`, `jax.block_until_ready()`, or bare `print()` inside `@jax.jit` or tight training loops. Accumulate metrics on device via `jax.new_ref` or returned scalars, and emit telemetry via `jax.debug.callback` or host logging at fixed intervals.
+Never call `.item()`, `float()`, `np.asarray()`, `jax.block_until_ready()`, or bare `print()` inside `@jax.jit` or tight training loops. Accumulate metrics on device via `jax.new_ref` or returned scalars, overlap host transfers via `jax.copy_to_host_async`, and emit telemetry via `jax.debug.callback` or host logging at fixed intervals.
 
 <a id="J-NO-META-DOCS"></a>
 ### J-NO-META-DOCS: Document the End-State, Not Migration Diaries or Agent Self-Reports (`should`)

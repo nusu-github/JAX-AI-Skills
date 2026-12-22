@@ -54,6 +54,7 @@ err.throw()  # Inspects error code on host AFTER async execution when ready
 - **`jax.debug.print`**: Formats device values at runtime without breaking compilation (`jax.debug.print("step={s} loss={l:.4f}", s=step, l=loss)`). On **Python 3.14+**, `jax.debug.print` also accepts PEP 750 template strings (`t"loss={loss:.4f}"`) in JAX `0.12.1+`.
 - **`jax.debug.breakpoint()`**: Pauses XLA execution and opens an interactive CLI inspector showing live device array values in the call stack.
 - **`with jax.disable_jit():` (or `JAX_DISABLE_JIT=1`)**: Runs `@jax.jit` functions eagerly op-by-op so standard Python `breakpoint()` / `pdb` postmortem and `print()` work directly.
+- **`with jax.thread_guard():` & Python `3.14t` free-threaded builds**: Detects concurrent multi-thread device enqueue races in multi-controller JAX (`0.12.2` also fixed free-threaded race conditions in `jaxlib` caches).
 
 ### 2.2 Critical Multi-Controller Hang Trap
 
@@ -87,11 +88,11 @@ with jax.log_compiles(True), jax.explain_cache_misses(True):
    - **Repeated every step (`JAX_EXPLAIN_CACHE_MISSES=1` tells you why)**:
      - Passing changing **Python `int`/`float` scalars** (e.g., `step` or `lr` as Python float instead of `jnp.asarray(step, dtype=jnp.int32)`).
      - Passing **variable sequence lengths / final partial batch shapes** (fix: pad/bucket shapes to powers of two or `drop_remainder=True` in Grain).
-     - Mutating PyTree keys/metadata, passing a `static_argnames` config whose float loss weights change across epochs (fix: keep boolean structure flags static and pass scalar weights as a dynamic `float32` PyTree), or defining a **nested `@jax.jit` / `@nnx.jit` closure inside an outer function** like `evaluate(...)` (`IDIOM-005` — hoist `@jit` functions to module top-level).
-   - **Single trace takes tens of seconds + huge jaxpr**:
-     - An **unrolled Python `for` loop** over layers or timesteps inside `@jax.jit` (`J-JAX-SHAPED`). Use `eqn_count_pprof` below to locate the exact line!
+     - Mutating PyTree keys/metadata, passing a `static_argnames` config whose scalar `float` loss weights change across epochs (`IDIOM-010`, `WARNING`: keep scalar `float`s dynamic unless they determine static output shapes or Python control-flow branching), or defining a **nested `@jax.jit` / `@nnx.jit` closure inside an outer function** like `evaluate(...)` (`IDIOM-005`, `WARNING` — hoist `@jit` functions to module top-level).
+   - **Single trace takes tens of seconds + huge jaxpr (or bloated constants)**:
+     - An **unrolled Python `for` loop** over layers or timesteps inside `@jax.jit` (`J-JAX-SHAPED`). Use `eqn_count_pprof` below to locate the exact line, and use `jax_allowed_constants_max_bytes` (`0.12.2`) to enforce an upper byte cap on closed-over constants (raising `ValueError` with the first use site when exceeded; set `jax_embedded_constants_max_bytes=-1` to embed all constants).
 2. **`Finished XLA compilation ... in X sec` dominates**:
-   - Enable persistent compilation caching (`JAX_ENABLE_COMPILATION_CACHE=yes`, `JAX_COMPILATION_CACHE_DIR=...`); verify cache hits in CI with `jax_compilation_cache_check_contents=True`.
+   - Enable persistent compilation caching (`JAX_ENABLE_COMPILATION_CACHE=yes`, `JAX_COMPILATION_CACHE_DIR=...`; JAX `0.12.2` fixed multi-process CPU cache keys and Python 3.14 `compression.zstd` handling); verify cache hits in CI with `jax_compilation_cache_check_contents=True`.
    - Collapse stacked identical transformer/DiT blocks into `jax.lax.scan` or `jax.lax.fori_loop`.
    - Lower compilation effort for non-critical helper functions via `jax.jit(init_fn, compiler_options={"optimization_level": jax.CompilerEffortLevel.O1})`.
 
@@ -124,7 +125,7 @@ Naive `time.perf_counter()` around a JAX call measures **async C++ dispatch queu
 1. **Pre-place inputs on the target device (`jax.device_put` + `block_until_ready`)** so host-to-device PCIe transfer is not mixed into kernel runtime.
 2. **Match dtypes & matmul precision explicitly**: JAX defaults to `float32` (and `bfloat16`/`TF32` MXU/TensorCore accumulation), whereas NumPy defaults to `float64`. Match `dtype=np.float32` and `jax.lax.Precision` for apples-to-apples comparisons.
 3. **Warm up `@jax.jit` once and block** before starting the timer or opening `with jax.profiler.trace(trace_dir):` (capture steady-state steps such as `2..6` and call `jax.block_until_ready` before closing the trace context so XLA compilation does not swamp XProf Roofline/Trace Viewer).
-4. **Call `jax.block_until_ready(out)` inside the timed region** (on the final iteration for throughput, or per iteration for single-step latency; in real training loops outside benchmarks, never sync per step—read scalars only every `log_interval_steps`, `IDIOM-006`).
+4. **Call `jax.block_until_ready(out)` inside the timed region** (on the final iteration for throughput, or per iteration for single-step latency; in real training loops outside benchmarks, never sync per step—overlap D2H copies via `jax.copy_to_host_async(pytree)` / `arr.copy_to_host_async()` and read scalars only every `log_interval_steps`, `IDIOM-006`, `INFO`).
 5. **Annotate steps with `jax.named_scope` / `jax.profiler.StepTraceAnnotation`** when capturing XProf or `nsys-jax` device-side kernel durations (device hardware timers avoid Python host jitter altogether for sub-millisecond kernels).
 
 ```python

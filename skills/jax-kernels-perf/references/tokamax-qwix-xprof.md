@@ -97,8 +97,8 @@ JAX_COMPILATION_CACHE_EXPECT_PGLE=yes nsys-jax -o trace.nsys-rep python train.py
 | **Blackwell Command Buffers** | `--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL` | Reduces CPU launch overhead with CUDA Graphs on Blackwell. |
 | **Memcpy Local P2P** | `--xla_gpu_use_memcpy_local_p2p=true` | Uses Copy Engine for intra-node single-process P2P transfers. |
 | **MaxText NVFP4 (Blackwell)** | `quantization=te_nvfp4` / `NVFP4BlockScaling` | Enables 16x16 Random Hadamard Transform + automatic backward **Stochastic Rounding (SR)**; pair with `remat_policy='minimal_with_context_and_quantization'`. |
-| **JAX 0.12.1+ Emulated BF16** | `DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` / `_X4` | Emulates BF16 matmul precision using 3 or 4 FP8 products accumulated in FP32. |
-| **JAX 0.12.2+ Block Scaling & Sparsity** | `jax.lax.dot_general_ext` (`BlockScaling`, `StructuredSparsity`) | Extended contraction primitive passing MXFP8/NVFP4 block-scale and structured-sparsity operands directly to XLA. |
+| **JAX 0.12.1+ Emulated BF16** | `DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` / `_X4` | Emulates BF16 matmul precision using 3 or 4 `float8_e4m3fn` products accumulated in FP32. |
+| **JAX 0.12.2+ Block Scaling & Sparsity** | `jax.lax.dot_general_ext` (`BlockScaling`, `StructuredSparsity`) | Extended contraction primitive passing MXFP8/NVFP4 block-scale and structured-sparsity operands directly to XLA. **Differentiation and batching (`vmap`) are NOT supported** (`jax/_src/lax/lax.py`) — inside training loops, use **Qwix** (`QtProvider` / `QtRule`) or wrap in `jax.custom_vjp` (or experimental `jax.experimental.hijax.HiPrim`). |
 
 ---
 
@@ -141,11 +141,12 @@ with result:
 - **Regression Testing**: Every Tokamax op provides a portable pure-JAX reference (`_fwd`) and `ArgSpecs` workload catalogs (`test_base.py`); validate any fused or custom config against the unfused reference with `chex.assert_trees_all_close` / `all_equal`.
 - **Serialization Caveat**: Functions exported with Tokamax kernels are bound to the target device hardware (losing cross-device StableHLO portability) and follow JAX's 6-month serialization compatibility window.
 
-### 3.3 Hardware & VMEM/CAE Targeting (`TPU7x` GA; `TPU 8t/8tx`, `TPU 8i/8i Max` Preview)
+### 3.3 Hardware & VMEM/CAE Targeting (`v5p`, `v6e`, `TPU7x` GA; `TPU 8t/8tx`, `TPU 8i/8i Max` Preview)
 
-- **Ironwood (`TPU7x`, GA Mar 2026)**: First GA TPU with native **FP8 MXU** + hardware SR. Configure **`TP=2`** to saturate its dual-chiplet die-to-die interconnect alongside FSDP + EP + CP, **Tokamax** Splash Attention & Megablox GMM, and explicit **VMEM** pipelining.
-- **`TPU 8t` & `TPU 8tx` (2026 Preview / Coming Soon)**: **8t** scales 3D Torus Superpods (up to 9,600 chips / 2 PB HBM, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs FP4, 6,528 GB/s HBM BW, SparseCore, **Virgo Network**, **TPUDirect RDMA/Storage**, Arm Axion; 2.7x training perf/dollar vs. Ironwood). **8tx** (Nov 2026) adds hardware-isolated confidential computing with **5th Gen AMD EPYC** host CPUs.
-- **`TPU 8i` & `TPU 8i Max` (2026 Preview / Coming Soon)**: **8i** uses **`Boardfly`** topology (1,152 chips/Pod, 288 GB HBM, **384 MB on-chip SRAM / VMEM**, 8,601 GB/s HBM BW, 10.1 PFLOPs FP4) plus a **Collectives Acceleration Engine (CAE)** programmed via **Pallas/Mosaic**. **8i Max** (Nov 2026) packages dual 8i chips (**2x compute, 2x SRAM, 2x HBM bandwidth**) for ultra-long-context and multi-agent serving.
+- **TPU `v5p` (GA)**: 8,960 chips/Pod over a 3D torus, 95 GiB usable (96 GiB physical) HBM, 4 SparseCores/chip, and FP8 support.
+- **Ironwood (`TPU7x`, GA Mar 2026)**: First GA TPU with native **FP8 MXU** + hardware SR, 192 GB HBM, and 2 SparseCores (4 physical). Configure **`TP=2`** to saturate its dual-chiplet die-to-die interconnect alongside FSDP + EP + CP, **Tokamax** Splash Attention & Megablox GMM, and explicit **VMEM** pipelining.
+- **`TPU 8t` & `TPU 8tx` (2026 Preview / Coming Soon)**: **8t** scales 3D Torus Superpods (up to 9,600 chips / 2 PB HBM, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs native **FP4**, 6,528 GB/s HBM BW, **SparseCore** retained, **Virgo Network**, **TPUDirect RDMA/Storage**, Arm Axion). **8tx** (Nov 2026) adds hardware-isolated confidential computing with **5th Gen AMD EPYC** host CPUs.
+- **`TPU 8i` & `TPU 8i Max` (2026 Preview / Coming Soon)**: **8i** uses **`Boardfly`** topology (1,152 chips/Pod, 288 GB HBM, **384 MB on-chip SRAM / VMEM**, 8,601 GB/s HBM BW, 10.1 PFLOPs FP4); **SparseCore is retired on 8i and replaced by the Collectives Acceleration Engine (CAE)** programmed via **Pallas/Mosaic**. **8i Max** (Nov 2026) packages dual 8i chips (**2x compute, 2x SRAM, 2x HBM bandwidth**) for ultra-long-context and multi-agent serving.
 
 ---
 
@@ -156,9 +157,9 @@ Qwix intercepts `dot_general`, `einsum`, and `conv_general_dilated` using regex 
 ### 4.1 Supported Capabilities & XLA `QtProvider` (QAT vs. QT) vs. ODML `FakeQuant`
 
 - **Schemas**: Weight-only, Dynamic-Range (DRQ), and Static-Range Quantization (SRQ via `QuantStat` variables).
-- **Numerics & Calibration**: Native `int4`, `int8`, `fp8`; emulated `int1`-`int7`, `nf4`; per-channel or sub-channel (`tiled_axes`); calibration via `absmax`, `minmax`, `rms`, `fixed`; algorithms **GPTQ**, **AWQ**, **SmoothQuant**; **KV-cache quantization** (`int8`, `fp8`, `int4`).
+- **Numerics & Calibration**: Native `int4`, `int8`, `fp8`; emulated `int1`-`int7`, `nf4`; BF16 emulation presets (`DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` and `_X4` in JAX `0.12.1+`); per-channel or sub-channel (`tiled_axes`); calibration via `absmax`, `minmax`, `rms`, `fixed`; algorithms **GPTQ**, **AWQ**, **SmoothQuant**; **KV-cache quantization** (`int8`, `fp8`, `int4`).
 - **XLA QAT vs. XLA QT vs. ODML `FakeQuant` (Critical Distinction)**:
-  - **XLA QAT (`qwix.QtProvider` with `bwd_qtype=None`)**: Executes **real low-precision integer/FP8 contractions** in the forward pass (`dot_general` / `conv`) while keeping backward gradients in float STE -- making XLA QAT faster and more memory-efficient in forward execution than fake quantization.
+  - **XLA QAT (`qwix.QtProvider` with `bwd_qtype=None`)**: Executes **real low-precision integer/FP8 contractions** in the forward pass (`dot_general` / `conv`) while keeping backward gradients in float STE -- making XLA QAT faster and more memory-efficient in forward execution than fake quantization, and safely supporting `grad`/`vmap` (whereas raw `jax.lax.dot_general_ext` has no autodiff or `vmap` rules).
   - **XLA Quantized Training (`QT`, `qwix.QtProvider` with `qwix.QtRule(..., bwd_qtype="int8" | "fp8")`)**: Quantizes **both** forward and backward contractions (carrying forward the `google/aqt` `QTensor` lineage; pair backward quantization with **Stochastic Rounding**).
   - **Edge / ODML QAT (`qwix.OdmlQatProvider`)**: Inserts fusion-aware **`FakeQuant`** operations specifically so `OdmlConversionProvider` + `ai_edge_jax` can export full-integer static-range **LiteRT** (`.tflite`) models.
 

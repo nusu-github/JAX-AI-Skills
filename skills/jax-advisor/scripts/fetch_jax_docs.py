@@ -48,6 +48,18 @@ DEPRECATED_PYPI_WARNINGS = {
     "t5x": "WARNING: t5x is legacy Google infra. Prefer MaxText + Flax NNX.",
     "paxml": "WARNING: paxml is legacy Google infra. Prefer MaxText + Flax NNX.",
     "praxis": "WARNING: praxis is legacy Google infra. Prefer MaxText + Flax NNX.",
+    "tpu-raiden-jax": (
+        "WARNING: tpu-raiden-jax is retired and NOT controlled by Google's TPU Sync "
+        "project on PyPI. Use tpu-sync-jax instead."
+    ),
+    "tpu-raiden-torch": (
+        "WARNING: tpu-raiden-torch is retired and NOT controlled by Google's TPU Sync "
+        "project on PyPI. Use tpu-sync-torch instead."
+    ),
+    "ai-edge-torch": (
+        "WARNING: ai-edge-torch is deprecated and renamed to litert-torch. Migrate to "
+        "litert-torch (or ai-edge-jax / ai-edge-litert for JAX)."
+    ),
 }
 
 
@@ -123,6 +135,12 @@ DOCS_SOURCES: dict[str, DocSource] = {
         category="serving",
         description="OpenXLA XLA Serving Engine (XSE / xla-saved-model) Python-free C++ serving README.",
     ),
+    "xla-serving-docs": DocSource(
+        key="xla-serving-docs",
+        url="https://xla-serving.readthedocs.io/en/latest/",
+        category="serving",
+        description="OpenXLA XLA Serving Engine (XSE) official documentation (xla-saved-model-runner, C++ Interpreter, XProf).",
+    ),
     "litert-readme": DocSource(
         key="litert-readme",
         url="https://raw.githubusercontent.com/google-ai-edge/LiteRT/main/README.md",
@@ -177,6 +195,18 @@ DOCS_SOURCES: dict[str, DocSource] = {
         category="serving",
         description="vLLM-JAX production LLM serving README.",
     ),
+    "vllm-jax-docs": DocSource(
+        key="vllm-jax-docs",
+        url="https://docs.vllm.ai/projects/vllm-jax/en/latest/",
+        category="serving",
+        description="vLLM-JAX official TPU inference documentation.",
+    ),
+    "tpu-inference-readme": DocSource(
+        key="tpu-inference-readme",
+        url="https://raw.githubusercontent.com/vllm-project/tpu-inference/main/README.md",
+        category="serving",
+        description="vllm-project/tpu-inference (active source migrating to vllm-jax; vllm-tpu wheels) README.",
+    ),
     "sglang-jax-readme": DocSource(
         key="sglang-jax-readme",
         url="https://raw.githubusercontent.com/sgl-project/sglang-jax/main/README.md",
@@ -188,6 +218,12 @@ DOCS_SOURCES: dict[str, DocSource] = {
         url="https://raw.githubusercontent.com/google-pytorch/torch_tpu/main/README.md",
         category="interop",
         description="TorchTPU (google-pytorch/torch_tpu) native PyTorch backend for Cloud TPU README.",
+    ),
+    "torchtpu-docs": DocSource(
+        key="torchtpu-docs",
+        url="https://torchtpu.readthedocs.io/",
+        category="interop",
+        description="TorchTPU official ReadTheDocs documentation (installation, PyTorch-on-TPU APIs).",
     ),
     "bonsai-readme": DocSource(
         key="bonsai-readme",
@@ -218,6 +254,12 @@ DOCS_SOURCES: dict[str, DocSource] = {
         url="https://raw.githubusercontent.com/jax-ml/jax/main/docs/whats-new.md",
         category="core",
         description="Upstream JAX newly documented 101-601 guides (first-class VJPs, saveable_args, sharding-ad, HiPrim derivatives, compiler_options).",
+    ),
+    "jaxtyping-faq": DocSource(
+        key="jaxtyping-faq",
+        url="https://docs.kidger.site/jaxtyping/faq/",
+        category="typing",
+        description="jaxtyping FAQ (1D leading-space axis syntax, __future__.annotations pitfalls, Ruff F722, typechecker hooks).",
     ),
 }
 

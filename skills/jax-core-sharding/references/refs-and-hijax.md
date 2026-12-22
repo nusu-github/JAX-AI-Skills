@@ -65,11 +65,13 @@ For value arguments where only some gradients are needed, mix entries in `.with_
 - Pass a `Ref` to accumulate in-place (`grad_acc += ct`).
 - Pass `jax.ad.GradValue()` to return that argument's cotangent as a normal immutable value.
 - Pass `jax.ad.DontWant()` to skip computing that argument's cotangent entirely (dead-code elimination in transpose rules).
-- **Auxiliary forward diagnostics & execution controls (`0.12.1+` / `0.12.2+`)**: Use `jax.grad(..., with_logs=True)` / `jax.value_and_grad(..., with_logs=True)` to emit auxiliary forward logs cleanly without manual tuple-plumbing boilerplate, `jax.avals` for public abstract-value inspection, and `jax.execution_options` for per-call execution options on compiled callables.
+- **Backward-pass gradient logs & execution controls (`0.12.1+` / `0.12.2+`)**:
+  - `jax.grad(..., with_logs=True)` and `jax.value_and_grad(..., with_logs=True)` (keyword-only) return **backward-pass** gradient log diagnostics (matching `jax.vjp(...)[1].with_logs`): `grad` returns `(grad, logs)` (or `(grad, aux, logs)` when `has_aux=True`), and `value_and_grad` returns `(val, (grad, logs))` (or `((val, aux), (grad, logs))`). Forward-pass auxiliary outputs continue to use `has_aux=True`.
+  - Inspect abstract array types with `jax.avals` (alongside `Mesh.axes` / `AbstractMesh.axes`, e.g., `f32[3@X]`), enforce closed-over constant byte caps with `jax_allowed_constants_max_bytes` (or embed all via `jax_embedded_constants_max_bytes=-1`), and pass per-call options via `jax.execution_options`.
 
-### First-Class VJP PyTrees & `saveable_args` (Split Fwd/Bwd & FSDP Re-Gather)
+### First-Class VJP PyTrees, `jax.fwd_and_bwd`, & `saveable_args` (Split Fwd/Bwd & FSDP Re-Gather)
 
-The callable returned by `jax.vjp` is a **first-class PyTree** whose leaves are the forward pass's saved residuals. You can pass it across separate `@jax.jit` functions (e.g., custom 1F1B / Zero-Bubble pipeline schedules or `memory_kind="pinned_host"` residual offloading) and exclude verbatim arguments such as large gathered weights via **`saveable_args`**:
+For reusable split forward/backward steps across iterations, use **`jax.fwd_and_bwd(fun, argnums, has_aux=False, jitted=True)`** (`0.12.2` fixed duplicate `argnums` checking). Additionally, the callable returned by `jax.vjp` is a **first-class PyTree** whose leaves are the forward pass's saved residuals. You can pass it across separate `@jax.jit` functions (e.g., custom 1F1B / Zero-Bubble pipeline schedules or `memory_kind="pinned_host"` residual offloading) and exclude verbatim arguments such as large gathered weights via **`saveable_args`**:
 
 ```python
 # 1. Separately compiled forward & backward stages excluding weights from saved residuals
@@ -127,7 +129,7 @@ def logged_step(x):
 
 ## 3. Custom Types & Unified Custom Derivatives with `jax.experimental.hijax`
 
-**Note:** `jax.experimental.hijax` unifies JAX's two traditional extension mechanisms (`custom_jvp` / `custom_vjp` and low-level `core.Primitive`). A **`HiPrim`** carries a Python `expand` implementation while acting as a single jaxpr primitive that can define **both forward (`jvp`) and reverse (`vjp_fwd` / `vjp_bwd` with structured residuals) differentiation rules alongside `vmap` and Explicit Sharding rules** in one place (making it a more capable alternative when `custom_vjp` cannot compose with `jvp` or `vmap`, or when wrapping `jax.ffi` calls). Pair `HiPrim` with **`HiType`** when you also need a **non-PyTree-leaf type** that:
+**Experimental Status & Scope:** `from jax.experimental.hijax import HiPrim, HiType, ShapedArray, register_hitype` is still **experimental** and its APIs are expected to evolve. JAX's classic `jax.custom_jvp` and `jax.custom_vjp` decorators remain **fully supported** and are often more convenient for standard/simple custom derivatives. Use `HiPrim` / `HiType` when you need unified `jvp`, `vjp_fwd` / `vjp_bwd` (with structured residuals), `vmap`, and Explicit Sharding rules in one primitive (e.g., wrapping `jax.ffi` calls), or when you need a **non-PyTree-leaf type** that:
 - Appears in jaxprs as a single value of a single type (`q8[128@data, 64]`) instead of flattened leaves.
 - Enforces strict invariants (values are only created/consumed via `HiPrim` operations).
 - Has a **tangent type different from its primal structure** (e.g., `int8` + `float32` scale has a continuous `float32` tangent).
@@ -192,7 +194,7 @@ def quantize(x):
 ```
 
 Key HiJAX implementation rules:
-- **Primitives outside, container inside**: Never construct `QArray(...)` directly inside `@jax.jit` user functions (that smuggles tracers); always call `HiPrim` wrappers like `quantize(x)` and manipulate `QArray` inside `expand`, `lower_val`, and `raise_val`.
+- **Primitives outside, container inside**: Never construct `QArray(...)` directly inside `@jax.jit` user functions (that smuggles tracers); always call `HiPrim` wrappers like `quantize(x)` and manipulate `QArray` inside `expand`, `lower_val`, and `raise_val`. (`HiPrim.__init__` executes `self.__dict__.update(self.params)`, so `self.<param>` attribute access works inside `expand`.)
 - **Unified autodiff, structured residuals & batching**: Implement `jvp` (for unified forward/reverse autodiff derivation) or `vjp_fwd` / `vjp_bwd` (handling `GradAccum`: `ValAccum`, `RefAccum`, `NullAccum`, plus inspectable structured residuals on the returned first-class VJP object). Verify every `HiPrim` with `jax.test_util.check_jvp`, `check_vjp`, and `check_grads` under `jax.enable_x64(True)` (see `jax-testing-debugging`).
 - **Explicit Sharding consistency**: Keep `out_aval.sharding` consistent with what `expand` actually emits (JAX trusts your typing rule).
 
@@ -217,7 +219,7 @@ During testing, wrap critical stochastic code with `with jax.debug_key_reuse(Tru
 Because Python static type checkers do not prove dynamic rank/axis-dimension expressions (`"batch seq dim"`), pair **Layer 1 static type checking** with **Layer 2 trace-time shape/dtype checking** and a **JAX-safe `Ruff` config**:
 
 1. **Layer 1 -- Static Type Checker**:
-   - **Default (`Pyrefly`, `[tool.pyrefly]`)**: Aligned with upstream `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`; supports `jaxtyping`'s `@static_jaxtyping` protocol natively. Always define an explicit `[tool.pyrefly]` section in `pyproject.toml`.
+   - **Default (`Pyrefly`, `[tool.pyrefly]`)**: Aligned with upstream `jax-ml/jax`, `google/flax`, `google-deepmind/optax`, and `google/qwix`. Pyrefly **does not follow strict SemVer** (releases may introduce new type errors or breaking changes; pin explicitly or use `pyrefly suppress` on upgrades). For optional static shape checks (Pyrefly `1.4.0+`), `@static_jaxtyping` is **experimental** and shipped in the separate **`pyrefly-shape-extensions`** distribution (`from shape_extensions import static_jaxtyping`, **never** `from jaxtyping import static_jaxtyping`, which raises `ImportError`); it supports only a subset of `jaxtyping` syntax (no dtype refinement checks, full dimension expressions, PyTree annotations, or broadcast semantics). Always define `[tool.pyrefly]` in `pyproject.toml`.
    - **Equinox / SciML (`Pyright` or `basedpyright`, `[tool.pyright]`)**: Aligned with `equinox`/`diffrax`/`optimistix`/`lineax` (`reportIncompatibleVariableOverride = false` for abstract `eqx.Module` fields).
    - **All-Astral `uv` + `ruff` + `ty` (`ty 1.5+`, `[tool.ty]`)**: Fast Rust gradual baseline for CI/monorepos without `pyrefly` (`ty` treats `Float[Array, "..."]` structurally as `Array`).
    - **Never use `pytype`**: `google/pytype` is archived (EOL Mar 2026, capped at Python `<=3.12`, incompatible with JAX `0.12.2+` which requires Python `>=3.12`).

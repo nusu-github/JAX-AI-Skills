@@ -10,13 +10,13 @@ Use low-level hardware-direct programming only after **XProf** or **`nsys-jax`**
 | **`jax.pallas` (GPU)** | NVIDIA Ampere/Hopper/Blackwell | Mosaic GPU (`jax.pallas.mosaic_gpu`) | TMA async copies, warp specialization, 2CTA Blackwell MMA | Composes with `jax.jit` / `jax.shard_map` (Mosaic GPU APIs evolve fast) |
 | **Pallas Fuser** | TPU (`jax.pallas.fuser`) | `@fuser.fuse` / `@fuser.fusible` | Folds JAX prologues/epilogues into VMEM tiles with zero HBM round-trips | Forward fusion; wrap fwd+bwd in `@jax.custom_vjp` |
 | **NVIDIA CuTe DSL** | NVIDIA SM 8.0+ (CUDA 12.9-13.x) | Python `@cute.kernel` / `@cute.jit` | Full CUTLASS 4.4+ (`nvidia-cutlass-dsl 4.9+`) layouts, TMA/WGMMA, SM100 MMA | `cutlass.jax.cutlass_call` supports `@jax.jit`, `jax.shard_map`, `jax.vmap`, `jax.export` |
-| **`jax.ffi` / `jax.executor`** | CPU, NVIDIA/AMD/Intel GPU, TPU | C++ / CUDA (`xla/ffi/api/ffi.h`) & GPU Thunks | Zero-rewrite integration of C++/CUDA kernels & XLA GPU `ThunkExecutor` splicing | Wrap `ffi_call` in `jax.experimental.hijax.HiPrim` + `jax.shard_map` |
+| **`jax.ffi` / `jax.executor`** | CPU, NVIDIA/AMD/Intel GPU, TPU | C++ / CUDA (`xla/ffi/api/ffi.h`) & GPU Thunks | Zero-rewrite integration of C++/CUDA kernels & XLA GPU `ThunkExecutor` splicing | Pair `ffi_call` with `@jax.custom_vjp`/`@jax.custom_jvp` (or experimental `jax.experimental.hijax.HiPrim`) + `jax.shard_map` |
 
 ---
 
 ## 2. `jax.pallas` (Top-Level in JAX `0.12.1+`; `pallas.triton` Removed in `0.12.2`)
 
-Pallas lives at top-level `jax.pallas` (moved from `jax.experimental.pallas` in `0.12.1`; `jax.experimental.pallas.triton` and `jaxlib.triton` MLIR bindings were removed in `0.12.2`).
+Pallas (`tpu`, `tpu_sc`, `mosaic_gpu`, `fuser`) lives at top-level `jax.pallas` (moved from `jax.experimental.pallas` in `0.12.1`; `jax.experimental.pallas.triton` and `jaxlib.triton` MLIR bindings were removed in `0.12.2`). **`jax.experimental.pallas.ops` stayed under `jax.experimental.pallas`** (`jax.pallas.ops` does **not** exist).
 
 ```python
 import jax
@@ -66,7 +66,7 @@ def pallas_add(x: jax.Array, y: jax.Array) -> jax.Array:
 
 ### 2.2 TPU SparseCore Programming (`jax.pallas.tpu_sc`)
 
-SparseCores (2–4 per TPU chip; 16 independent vector subcores per SparseCore; SIMD lanes; per-subcore `pltpu.VMEM`, shared `pltpu.VMEM_SHARED`, and `pltpu.SMEM`) accelerate workloads that stall TensorCores:
+SparseCores (4/chip on `v5p`, 2/chip on `v6e`, 2/chip [4 phys] on `TPU7x`, retained on **`TPU 8t`**, and **retired/replaced by CAE on `TPU 8i`**; 16 independent vector subcores per SparseCore; SIMD lanes; per-subcore `pltpu.VMEM`, shared `pltpu.VMEM_SHARED`, and `pltpu.SMEM`) accelerate workloads that stall TensorCores:
 - Irregular **gather / scatter** (`sync_copy(data_hbm.at[indices_vmem], out_vmem)`), sorting, unique, histograms, and ragged reductions.
 - Query hardware capabilities dynamically via `sc_info = pltpu.get_tpu_info().sparse_core`.
 
@@ -104,7 +104,7 @@ def sc_gather(table: jax.Array, indices: jax.Array) -> jax.Array:
 
 **SparseCore Engineering Rules**:
 1. **Push vs. Pull Stream Semaphores**: On `VectorSubcoreMesh`, push streams (`VMEM -> HBM / VMEM_SHARED / SMEM`) track only source reads via `src_sem` (`copy.wait_read()`); pass `sem=None` and call `copy.wait_write()` to fence destination writes. Pull streams (`HBM -> VMEM`) track destination writes via `sem` directly.
-2. **Zero-Copy Shared VMEM Slicing**: On hardware with `pltpu.VMEM_SHARED` (e.g., Ironwood / 8t / 8i), DMA into `VMEM_SHARED` (minormost dim = `num_subcores * stripe_size`) and call `plsc.slice_subcore_vmem_from_shared(shared_ref)` flanked by `plsc.subcore_barrier()`.
+2. **Zero-Copy Shared VMEM Slicing**: On hardware with `pltpu.VMEM_SHARED` (e.g., Ironwood / `TPU 8t`), DMA into `VMEM_SHARED` (minormost dim = `num_subcores * stripe_size`) and call `plsc.slice_subcore_vmem_from_shared(shared_ref)` flanked by `plsc.subcore_barrier()`. *(Note: `TPU 8i` retired SparseCore in favor of CAE.)*
 3. **Overlap TensorCore & SparseCore**: Place TensorCore and SparseCore kernels in the same `@jax.jit` function; XLA schedules them concurrently when data dependencies allow.
 
 ### 2.3 Pallas Fuser API (`jax.pallas.fuser`)
@@ -262,9 +262,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 );
 ```
 
-### 4.2 Registration, `HiPrim` Transformations, and Sharding
+### 4.2 Registration, Custom Derivatives (`custom_vjp` vs. Experimental `HiPrim`), and Sharding
 
-Compile to a shared library (or `nanobind` module returning a capsule), register per platform, and wrap with `jax.experimental.hijax.HiPrim` + `jax.shard_map` so `grad`, `jvp`, `vmap`, and multi-device sharding compose cleanly (replacing deprecated `vmap_method` on `ffi_call`):
+Compile to a shared library (or `nanobind` module returning a capsule) and register per platform. JAX's classic `@jax.custom_vjp` and `@jax.custom_jvp` remain **fully supported** and are often simpler for standard FFI forward/backward pairs; for unified primitive authoring with `vmap`/effect rules, **`from jax.experimental.hijax import HiPrim`** is available as an **experimental** API (expect imports and interfaces to evolve) alongside `jax.shard_map` (replacing deprecated `vmap_method` on `ffi_call`):
 
 ```python
 import ctypes
