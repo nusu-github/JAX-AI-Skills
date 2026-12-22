@@ -218,6 +218,9 @@ class TestValidatePlugin(unittest.TestCase):
         self.assertTrue(data["valid"])
         self.assertEqual(data["summary"]["error"], 0)
         self.assertEqual(data["summary"]["warning"], 0)
+        self.assertEqual(data["metrics"]["skills_count"], 6)
+        self.assertEqual(data["metrics"]["rules_count"], 2)
+        self.assertEqual(data["metrics"]["agents_count"], 1)
 
     def test_minimal_valid_fixture_passes_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -608,12 +611,14 @@ class TestAuditJaxProject(unittest.TestCase):
                 "import jax.executor\n"
                 "import jax.numpy as jnp\n"
                 "from jax import export\n"
+                "from jax.experimental import checkify\n"
                 "from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P\n"
                 "from flax import nnx\n"
                 "import optax\n"
                 "import orbax.checkpoint.v1 as ocp\n"
                 "import grain.python as grain\n"
                 "import chex\n"
+                "import hypothesis\n"
                 "import torch_tpu\n"
                 "import torchax\n"
                 "import tpu_sync_jax\n"
@@ -629,11 +634,16 @@ class TestAuditJaxProject(unittest.TestCase):
                 "    return x\n\n"
                 "def run_modern() -> None:\n"
                 "    mesh = jax.make_mesh((2,), ('dp',), axis_types=(AxisType.Explicit,))\n"
+                "    with jax.set_mesh(mesh):\n"
+                "        pass\n"
+                "    with open(__file__, encoding='utf-8') as _fh:\n"
+                "        pass\n"
                 "    key = jax.random.key(42)\n"
                 "    ref = jax.new_ref(jnp.zeros((4,)), grad=False, reread=True)\n"
                 "    jax.debug.callback(lambda v: None, ref[...])\n"
                 "    _ = (jax.jit, jax.shard_map, jax.pallas, jax.ffi, jax.executor, export, key, mesh)\n"
                 "    _ = (jax.execution_options, jax.lax.dot_general_ext, torch_tpu, xla_saved_model)\n"
+                "    _ = (checkify, jax.CompilerEffortLevel, jax.live_devices, jax.thread_guard, hypothesis)\n"
                 "    _ = (Mesh, NamedSharding, P, optax, ocp, grain, chex, torchax, tpu_sync_jax)\n",
                 encoding="utf-8",
             )
@@ -670,6 +680,11 @@ class TestAuditJaxProject(unittest.TestCase):
                 "pyrefly",
                 "ruff",
                 "chex",
+                "hypothesis",
+                "checkify",
+                "CompilerEffortLevel",
+                "jax.live_devices",
+                "jax.thread_guard",
                 "torch_tpu",
                 "torchax",
                 "tpu_sync",
@@ -677,11 +692,11 @@ class TestAuditJaxProject(unittest.TestCase):
             ):
                 self.assertIn(signal, data["modern_signals"])
 
-            # Also verify dependency-file detection for chex, torchax, tpu-sync, ty, pyrefly, ruff
+            # Also verify dependency-file detection for chex, hypothesis, torchax, tpu-sync, ty
             deps_only = Path(tmp) / "deps_only"
             deps_only.mkdir()
             (deps_only / "requirements.txt").write_text(
-                "chex>=0.1.90\ntorchax>=0.0.10\ntpu-sync-jax>=0.1.1\n"
+                "chex>=0.1.90\nhypothesis>=6.115\ntorchax>=0.0.10\ntpu-sync-jax>=0.1.1\n"
                 "torch-tpu>=0.3.0\nxla-saved-model>=0.0.13\nty>=1.5.0\n",
                 encoding="utf-8",
             )
@@ -691,6 +706,7 @@ class TestAuditJaxProject(unittest.TestCase):
             self.assertEqual(deps_data["findings"], [])
             for signal in (
                 "chex",
+                "hypothesis",
                 "torchax",
                 "tpu_sync",
                 "torch_tpu",
@@ -698,6 +714,48 @@ class TestAuditJaxProject(unittest.TestCase):
                 "ty",
             ):
                 self.assertIn(signal, deps_data["modern_signals"])
+
+    def test_api_016_and_api_017_pmap_helpers_and_with_mesh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_py = Path(tmp) / "pmap_and_mesh.py"
+            bad_py.write_text(
+                "import contextlib\n"
+                "import jax\n"
+                "from jax.sharding import Mesh, PmapSharding\n\n"
+                "def bad_placement(shards, x, devs):\n"
+                "    a = jax.device_put_sharded(shards, devs)\n"
+                "    b = jax.device_put_replicated(x, devs)\n"
+                "    return a, b, PmapSharding\n\n"
+                "def bad_mesh_contexts(devs, annotated_mesh: Mesh):\n"
+                "    mesh = jax.make_mesh((2,), ('dp',))\n"
+                "    with mesh:\n"
+                "        pass\n"
+                "    with Mesh(devs, ('dp',)):\n"
+                "        pass\n"
+                "    with annotated_mesh:\n"
+                "        pass\n"
+                "    with jax.set_mesh(mesh):\n"
+                "        pass\n"
+                "    with contextlib.nullcontext():\n"
+                "        pass\n",
+                encoding="utf-8",
+            )
+            res = run_cli(AUDIT_SCRIPT, str(bad_py), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+
+            api_016 = [f for f in data["findings"] if f["rule_id"] == "API-016"]
+            api_017 = [f for f in data["findings"] if f["rule_id"] == "API-017"]
+            self.assertGreaterEqual(len(api_016), 3, data["findings"])
+            self.assertEqual(
+                [f["line"] for f in api_017],
+                [12, 14, 16],
+                data["findings"],
+            )
+            self.assertTrue(all(f["severity"] == "error" for f in api_016))
+            self.assertTrue(all(f["severity"] == "warning" for f in api_017))
+            self.assertIn("NamedSharding", api_016[0]["recommendation"])
+            self.assertIn("jax.set_mesh", api_017[0]["recommendation"])
 
     def test_late_2026_new_rules_and_multiline_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

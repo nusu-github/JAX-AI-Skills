@@ -27,7 +27,9 @@ When verifying exact API promotions, flag removals, or recent releases, inspect 
 
 | Project | Canonical Repository | What to Check |
 | :--- | :--- | :--- |
-| **JAX** | `jax-ml/jax` | `CHANGELOG.md`, `docs/` (0.12.2 promotions: `jax.pallas`, `jax.shard_map`, `jax.executor`, `dot_general_ext`, `execution_options`, `jax.new_ref`, Shardy, `HiJAX`) |
+| **JAX** | `jax-ml/jax` | `CHANGELOG.md`, `docs/whats-new.md`, `docs/101..601/` (0.12.2 promotions: `jax.pallas`, `jax.shard_map`, `@executor.jit`, first-class VJP `saveable_args`, `unreduced`/`reduced`, `compiler_options`, `memory_kind`, `jax.new_ref`, `HiPrim`, Shardy) |
+| **Pallas Portal** | `jax-ml/jax` (`https://pallas.jax.dev/`) | Official Pallas kernel language docs (TPU TensorCore/SparseCore, Mosaic GPU, BlockSpecs, pipelining, CPU `interpret=True`) |
+| **How To Scale Your Model** | `jax-ml/scaling-book` (`https://jax-ml.github.io/scaling-book/`) | DeepMind textbook on TPU/GPU Roofline, ICI/DCN collective costs, and FSDP/TP/PP/EP LLM scaling math |
 | **Flax NNX** | `google/flax` | `docs/`, `CHANGELOG.md` (`nnx`, `nnx.bridge`, `nnx.Rngs`, `[tool.pyrefly]`) |
 | **Optax** | `google-deepmind/optax` | `optax/CHANGELOG.md`, `docs/` (Muon, Shampoo, L-BFGS, subnormal `eps` guard) |
 | **Orbax** | `google/orbax` | `checkpoint/CHANGELOG.md`, `docs/` (`0.12.x` `orbax.checkpoint.v1`, OCDBT, `CheckpointLayout` Safetensors `F8_E8M0`, Pathways `Snapshotter`) |
@@ -47,6 +49,7 @@ When verifying exact API promotions, flag removals, or recent releases, inspect 
 | **vLLM-JAX** | `vllm-project/vllm-jax` | `README.md`, `docs/` (active code/PRs in `vllm-project/tpu-inference`, `vllm-tpu 0.35+`) |
 | **SGLang-JAX** | `sgl-project/sglang-jax` | `README.md`, `docs/` |
 | **Bonsai** | `jax-ml/bonsai` | `README.md` (NNX Gemma 3, Qwen 3, Mamba-2, DINOv3) |
+| **JAX LLM Examples** | `jax-ml/jax-llm-examples` | `README.md` (high-MFU pure-JAX Gemma 4, DeepSeek R1, Llama 4, Qwen 3, Kimi K2, OpenAI GPT-OSS, Nemotron 3 Nano) |
 | **Equinox** | `patrick-kidger/equinox` | `releases.atom`, `docs/` (`0.13.8+`) |
 
 ### Channel 5: Official Repo `AGENTS.md` & `.agents/skills/`
@@ -71,6 +74,10 @@ python3 scripts/fetch_jax_docs.py --list --json
 python3 scripts/fetch_jax_docs.py --source nvidia-jax-toolbox --dry-run
 python3 scripts/fetch_jax_docs.py --source cloud-pathways-intro --dry-run
 python3 scripts/fetch_jax_docs.py --source cloud-tpu-pytorch --dry-run
+python3 scripts/fetch_jax_docs.py --source pallas-docs --dry-run
+python3 scripts/fetch_jax_docs.py --source scaling-book --dry-run
+python3 scripts/fetch_jax_docs.py --source jax-whats-new --dry-run
+python3 scripts/fetch_jax_docs.py --source jax-llm-examples-readme --dry-run
 python3 scripts/fetch_jax_docs.py --source tokamax-docs --dry-run
 python3 scripts/fetch_jax_docs.py --source tpu-sync-readme --dry-run
 python3 scripts/fetch_jax_docs.py --source llm-d-readme --dry-run
@@ -80,6 +87,10 @@ python3 scripts/fetch_jax_docs.py --pypi orbax-checkpoint --dry-run
 
 # 4. Fetch live content (truncated to manage context budget)
 python3 scripts/fetch_jax_docs.py --source cloud-tpu-jax-ai-stack --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source jax-whats-new --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source scaling-book --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source pallas-docs --max-chars 8000
+python3 scripts/fetch_jax_docs.py --source jax-llm-examples-readme --max-chars 8000
 python3 scripts/fetch_jax_docs.py --source xla-serving-readme --max-chars 8000
 python3 scripts/fetch_jax_docs.py --source tpu-sync-readme --max-chars 8000
 python3 scripts/fetch_jax_docs.py --source llm-d-readme --max-chars 8000
@@ -108,10 +119,14 @@ python3 scripts/fetch_jax_docs.py --pypi qwix
   - `jax-tpu-embedding-agents` (`https://raw.githubusercontent.com/jax-ml/jax-tpu-embedding/main/AGENTS.md`)
   - `tokamax-docs` (`https://openxla.org/tokamax/`)
   - `tokamax-readme` (`https://raw.githubusercontent.com/openxla/tokamax/main/README.md`)
+  - `pallas-docs` (`https://pallas.jax.dev/`)
   - `vllm-jax-readme` (`https://raw.githubusercontent.com/vllm-project/vllm-jax/main/README.md`)
   - `sglang-jax-readme` (`https://raw.githubusercontent.com/sgl-project/sglang-jax/main/README.md`)
   - `torchtpu-readme` (`https://raw.githubusercontent.com/google-pytorch/torch_tpu/main/README.md`)
   - `bonsai-readme` (`https://raw.githubusercontent.com/jax-ml/bonsai/main/README.md`)
+  - `jax-llm-examples-readme` (`https://raw.githubusercontent.com/jax-ml/jax-llm-examples/main/README.md`)
+  - `scaling-book` (`https://jax-ml.github.io/scaling-book/`)
+  - `jax-whats-new` (`https://raw.githubusercontent.com/jax-ml/jax/main/docs/whats-new.md`)
 - **Changelog keys (`--changelog`)**: `jax`, `flax`, `optax`, `orbax`, `grain`, `qwix`, `tunix`, `equinox`.
 
 ## 3. Anti-Staleness Verification Checklist

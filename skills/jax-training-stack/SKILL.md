@@ -33,10 +33,10 @@ dependencies = [
 2. **Pure Functional PyTree Models, Physics-Informed ML, or SciML:**
    Use **Equinox (`equinox`)** -- the co-equal de facto standard alongside Flax NNX, integrating seamlessly with **Diffrax** (ODE/SDE/CDE), **Optimistix** (nonlinear optimization/implicit diff), **Lineax** (linear solvers), **jaxtyping**, and **`Pyright` / `basedpyright`**.
 3. **Production LLM Pretraining or Diffusion Pretraining (Skip Custom Boilerplate):**
-   - **MaxText**: Pure Python/JAX LLM pretraining (Gemma 4 26B MoE/31B Dense, DeepSeek-V3 Engram/mHC, Qwen3/3.8, Olmo MoE, Kimi-K2/K3, Llama, 4 context-parallel strategies, Muon/MuonClip, Blackwell NVFP4). Replaces legacy T5X/PaxML/Praxis.
-   - **MaxDiffusion**: Flux/Flux.2-Klein, Wan 2.1/2.2 27B Dual-Expert DiT, LTX-2 Video, SDXL with 2D Ulysses+Ring CP and Tokamax Ring Attention. Follow Lightricks video-diffusion lessons: unit-test sharding on CPU first, wrap repeated blocks in `lax.fori_loop` to shrink compile time/HBM, and benchmark MFU against **MaxText**.
-4. **Lightweight Research Models (Post-Transformers-v5):**
-   Hugging Face `transformers` v5 (Dec 2025) removed all `Flax*` classes. Use **Bonsai (`jax-ml/bonsai`)** (NNX Gemma 3, Qwen 3, Mamba-2, DINOv3), **Levanter (`marin-community/levanter`)** (Haliax named axes), or **EasyDeL**.
+   - **MaxText**: Pure Python/JAX LLM pretraining (Gemma 4 26B MoE/31B Dense, DeepSeek-V3 Engram/mHC, Qwen3/3.8, Olmo MoE, Kimi-K2/K3, Llama, 4 context-parallel strategies, Muon/MuonClip, Blackwell NVFP4). Replaces legacy T5X/PaxML/Praxis. Size Roofline & ICI/DCN communication bounds with **`jax-ml/scaling-book`** ("How To Scale Your Model", `jax-ml.github.io/scaling-book`).
+   - **MaxDiffusion**: Flux/Flux.2-Klein, Wan 2.1/2.2 27B Dual-Expert DiT, LTX-2 Video, SDXL with 2D Ulysses+Ring CP and Tokamax Ring Attention. Follow Lightricks video-diffusion lessons: unit-test sharding on CPU first (`jax_num_cpu_devices`, see `jax-testing-debugging`), wrap repeated blocks in `lax.fori_loop` to shrink compile time/HBM, and benchmark MFU against **MaxText**.
+4. **Minimal & Research LLM Implementations (Post-Transformers-v5):**
+   Hugging Face `transformers` v5 (Dec 2025) removed all `Flax*` classes. Use **`jax-ml/jax-llm-examples`** (high-performance pure-JAX Gemma 4, DeepSeek R1, Llama 4, Qwen 3, Kimi K2, OpenAI GPT-OSS, Nemotron 3 Nano), **Bonsai (`jax-ml/bonsai`)** (lightweight NNX Gemma 3, Qwen 3, Mamba-2, DINOv3), **Levanter (`marin-community/levanter`)** (Haliax named axes), or **EasyDeL**.
 5. **LLM Post-Training, Reasoning & Agentic RL:**
    Use **Tunix (`google-tunix 0.1.8+`)**: SFT, LoRA/QLoRA (Qwix), DPO, PPO, GRPO, GSPO, distillation, and multi-turn Agentic RL with async rollouts. Scale RL fleets with **`tpu-sync-jax` (`0.1.1+`)**, **`llm-d 1.1`** cooperative time-slicing (>70% duty cycle), **GKE Agent Sandbox (GA)** + RL SDK, and **OpenRL (CNCF Sandbox)**.
 

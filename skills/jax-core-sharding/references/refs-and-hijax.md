@@ -67,6 +67,32 @@ For value arguments where only some gradients are needed, mix entries in `.with_
 - Pass `jax.ad.DontWant()` to skip computing that argument's cotangent entirely (dead-code elimination in transpose rules).
 - **Auxiliary forward diagnostics & execution controls (`0.12.1+` / `0.12.2+`)**: Use `jax.grad(..., with_logs=True)` / `jax.value_and_grad(..., with_logs=True)` to emit auxiliary forward logs cleanly without manual tuple-plumbing boilerplate, `jax.avals` for public abstract-value inspection, and `jax.execution_options` for per-call execution options on compiled callables.
 
+### First-Class VJP PyTrees & `saveable_args` (Split Fwd/Bwd & FSDP Re-Gather)
+
+The callable returned by `jax.vjp` is a **first-class PyTree** whose leaves are the forward pass's saved residuals. You can pass it across separate `@jax.jit` functions (e.g., custom 1F1B / Zero-Bubble pipeline schedules or `memory_kind="pinned_host"` residual offloading) and exclude verbatim arguments such as large gathered weights via **`saveable_args`**:
+
+```python
+# 1. Separately compiled forward & backward stages excluding weights from saved residuals
+@jax.jit
+def fwd_stage(w, x):
+  return jax.vjp(layer_fn, w, x, saveable_args=(False, True))  # w replaced by NotSaveable()
+
+@jax.jit
+def bwd_stage(f_vjp, w, y_bar):
+  f_vjp.args_res[0] = w  # Restore excluded weight before applying VJP
+  return f_vjp(y_bar)
+
+# 2. FSDP weight re-gather inside a single compiled program:
+# MUST apply jax.lax.optimization_barrier(w_shard) before re-gathering in backward;
+# otherwise XLA's CSE reuses the forward all-gather and keeps full weights alive!
+def fsdp_bwd(res, y_bar):
+  layer_vjp, w_shard = res
+  w_shard = jax.lax.optimization_barrier(w_shard)
+  layer_vjp.args_res[0] = jax.lax.all_gather(w_shard, "fsdp", tiled=True)
+  w_bar, x_bar = layer_vjp(y_bar)
+  return jax.lax.psum_scatter(w_bar, "fsdp", scatter_dimension=0, tiled=True), x_bar
+```
+
 ---
 
 ## 2. Modern Host Callbacks
@@ -99,9 +125,9 @@ def logged_step(x):
 
 ---
 
-## 3. Custom Types & Primitives with `jax.experimental.hijax`
+## 3. Custom Types & Unified Custom Derivatives with `jax.experimental.hijax`
 
-**Note:** `jax.experimental.hijax` is experimental and evolving. Keep using standard PyTrees + `jax.custom_jvp` / `jax.custom_vjp` for ordinary custom derivatives on arrays. Reach for **HiJAX** (`HiType` + `HiPrim`) when you need a **non-PyTree-leaf type** that:
+**Note:** `jax.experimental.hijax` unifies JAX's two traditional extension mechanisms (`custom_jvp` / `custom_vjp` and low-level `core.Primitive`). A **`HiPrim`** carries a Python `expand` implementation while acting as a single jaxpr primitive that can define **both forward (`jvp`) and reverse (`vjp_fwd` / `vjp_bwd` with structured residuals) differentiation rules alongside `vmap` and Explicit Sharding rules** in one place (making it a more capable alternative when `custom_vjp` cannot compose with `jvp` or `vmap`, or when wrapping `jax.ffi` calls). Pair `HiPrim` with **`HiType`** when you also need a **non-PyTree-leaf type** that:
 - Appears in jaxprs as a single value of a single type (`q8[128@data, 64]`) instead of flattened leaves.
 - Enforces strict invariants (values are only created/consumed via `HiPrim` operations).
 - Has a **tangent type different from its primal structure** (e.g., `int8` + `float32` scale has a continuous `float32` tangent).
@@ -167,7 +193,7 @@ def quantize(x):
 
 Key HiJAX implementation rules:
 - **Primitives outside, container inside**: Never construct `QArray(...)` directly inside `@jax.jit` user functions (that smuggles tracers); always call `HiPrim` wrappers like `quantize(x)` and manipulate `QArray` inside `expand`, `lower_val`, and `raise_val`.
-- **Unified autodiff & batching**: Implement `jvp` (for unified forward/reverse autodiff derivation) or `vjp_fwd` / `vjp_bwd` (handling `GradAccum`: `ValAccum`, `RefAccum`, `NullAccum`). For `vmap`, implement `dec_rank` / `inc_rank` + a `MappingSpec` subclass on `HiType`, plus batch rules on `HiPrim` with explicit `axis_size` and spec-valued `in_axes` / `out_axes`.
+- **Unified autodiff, structured residuals & batching**: Implement `jvp` (for unified forward/reverse autodiff derivation) or `vjp_fwd` / `vjp_bwd` (handling `GradAccum`: `ValAccum`, `RefAccum`, `NullAccum`, plus inspectable structured residuals on the returned first-class VJP object). Verify every `HiPrim` with `jax.test_util.check_jvp`, `check_vjp`, and `check_grads` under `jax.enable_x64(True)` (see `jax-testing-debugging`).
 - **Explicit Sharding consistency**: Keep `out_aval.sharding` consistent with what `expand` actually emits (JAX trusts your typing rule).
 
 ---

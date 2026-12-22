@@ -1,6 +1,6 @@
 ---
 name: jax-advisor
-description: "Routes and advises on the late-2026 JAX AI Stack (JAX 0.12.2+, Shardy, Flax NNX, Optax, Orbax v1 0.12.13+, Grain 0.2.19+, Cloud Pathways GA, MaxText, Tunix, TPU Sync, llm-d 1.1, TorchTPU, Pyrefly, Ruff). Use for architecture selection, ecosystem navigation, legacy JAX/TF migration audits, JAX vs PyTorch/TorchTPU tradeoffs, typing/linting setup, or live doc lookup. Do NOT use for deep implementation; delegate to jax-core-sharding (Shardy, shard_map, Refs), jax-training-stack (NNX, Optax, Orbax, Grain, Pathways, MaxText, Tunix), jax-kernels-perf (Pallas, CuTe DSL, Tokamax, Qwix, XProf), or jax-serving-interop (vLLM-JAX, TPU Sync, llm-d, XSE, LiteRT/ML Drift, torchax/TorchTPU), and never for non-JAX/general Python tasks."
+description: "Routes and advises on the late-2026 JAX AI Stack (JAX 0.12.2+, Shardy, Flax NNX, Optax, Orbax v1 0.12.13+, Grain 0.2.19+, Cloud Pathways GA, MaxText, Tunix, TPU Sync, llm-d 1.1, TorchTPU, Pyrefly, Ruff). Use for architecture selection, Roofline/scaling math, ecosystem navigation, legacy JAX/TF migration audits, JAX vs PyTorch/TorchTPU tradeoffs, typing/linting/testing setup, or live doc lookup. Do NOT use for deep implementation; delegate to jax-core-sharding (Shardy, shard_map, VJP/saveable_args, Refs), jax-training-stack (NNX, Optax, Orbax, Grain, Pathways, MaxText, Tunix, jax-llm-examples), jax-kernels-perf (Pallas, executor.jit, CuTe DSL, Tokamax, Qwix, XProf), jax-serving-interop (vLLM-JAX, TPU Sync, llm-d, XSE, LiteRT/ML Drift, torchax/TorchTPU), or jax-testing-debugging (pytest CPU meshes, checkify, Pallas interpret, re-trace profiling, benchmarking), and never for non-JAX/general Python tasks."
 license: Apache-2.0
 ---
 
@@ -14,17 +14,18 @@ Entry point for designing JAX AI architectures, selecting active 2026 libraries,
 2. **Audit existing codebases**: Run `python3 scripts/audit_jax_project.py /path/to/repo --json` from this skill directory (`--help` for options; see [scripts/audit_jax_project.py](scripts/audit_jax_project.py) and [Migration Map](references/deprecation-migration-map.md)).
 3. **Select stack & apply principles**: Match the workload in the [Need-to-Stack Routing Table](#3-need-to-stack-routing-table) (deep specs in [Stack Matrix](references/stack-selection-matrix.md)) and follow [Engineering Principles](references/jax-engineering-principles.md) (`J-*` rules).
 4. **Delegate deep implementation to a spoke skill**:
-   - `jax-core-sharding`: `jax.jit`, Shardy, `AxisType.Explicit`, `jax.shard_map`, `jax.new_ref`, `jax.execution_options`, callbacks, `HiJAX`, typed PRNGs, `Pyrefly`/`Ruff`/`jaxtyping`.
-   - `jax-training-stack`: Flax NNX, Equinox, Optax, Orbax v1 (`0.12.13+`), Grain (`0.2.19+`), Cloud Pathways GA, MaxText, MaxDiffusion, Bonsai, Tunix, SciML.
-   - `jax-kernels-perf`: XProf / Managed XProf, JAX-Toolbox, Tokamax, Qwix (`0.1.10+`, Stochastic Rounding), `jax.pallas`, `jax.executor`, `dot_general_ext`, CuTe DSL, `jax.ffi`.
+   - `jax-core-sharding`: `jax.jit` (`compiler_options`), Shardy, `AxisType.Explicit` (`unreduced`/`reduced`), `jax.shard_map`, first-class `jax.vjp` (`saveable_args`), `memory_kind="pinned_host"`, `jax.new_ref`, `jax.execution_options`, `HiJAX` (`HiPrim`), `live_devices`/`thread_guard`, typed PRNGs, `Pyrefly`/`Ruff`/`jaxtyping`.
+   - `jax-training-stack`: Flax NNX, Equinox, Optax, Orbax v1 (`0.12.13+`), Grain (`0.2.19+`), Cloud Pathways GA, MaxText, `jax-llm-examples`, `scaling-book`, MaxDiffusion, Bonsai, Tunix, SciML.
+   - `jax-kernels-perf`: XProf / Managed XProf, JAX-Toolbox, Tokamax, Qwix (`0.1.10+`, Stochastic Rounding), `jax.pallas` (`pallas.jax.dev`), `@executor.jit` Schedule Mode, `dot_general_ext`, CuTe DSL, `jax.ffi`.
    - `jax-serving-interop`: `jax.export`, `TPU Sync`, `llm-d 1.1`, `vLLM-JAX`, `SGLang-JAX`, `XSE` (`xla-saved-model`), Direct PJRT C API, LiteRT (`ML Drift`), IREE, Safetensors, `TorchTPU` OSS (`torch_tpu`) / `torchax`, Keras 3.
+   - `jax-testing-debugging`: `pytest`/`conftest.py` virtual CPU meshes (`jax_num_cpu_devices`), strict guard fixtures, `check_grads` (`x64`), `Hypothesis`, `checkify`, Pallas `interpret=True`, Orbax/Grain resume parity, `eqn_count_pprof` re-trace diagnosis, and disciplined microbenchmarking.
 5. **Verify fast-moving APIs & flags**: Run [scripts/fetch_jax_docs.py](scripts/fetch_jax_docs.py) (`--help`) and consult [Doc Freshness Sources](references/doc-freshness-sources.md).
 
 ## 2. Three Structural Shifts & Continuum of Abstraction
 
 1. **Consolidated JAX AI Stack**: **TensorFlow 2.21+** entered maintenance-only mode (Mar 2026); Google recommends **JAX, Keras 3, and PyTorch** for new generative AI under [jaxstack.ai](https://jaxstack.ai/) and `jax-ml/jax`.
-2. **JAX 0.12.2 Compiler & Kernel Stack (Python 3.12–3.14)**: Runs on MLIR **Shardy** (retiring GSPMD and `jax_use_shardy_partitioner`), promotes `jax.pallas`, `jax.shard_map`, `jax.export`, and `jax.executor` (from `thunky`) to top-level, removes `pallas.triton`/`jaxlib.triton` and mandatory `scipy` runtime dependency (linking 64-bit ILP64 LAPACK directly), adds **Explicit Sharding** (`AxisType.Explicit`), **Mutable Refs** (`jax.new_ref(..., grad=..., reread=...)`), `jax.lax.dot_general_ext` (`BlockScaling` / `StructuredSparsity`), `jax.execution_options`, and **NVIDIA CuTe DSL** (`cutlass.jax.cutlass_call`).
-3. **HF `transformers` v5 Flax Removal & `TorchTPU` OSS**: `transformers` v5 (Dec 2025) removed `Flax*` and `TF*` classes; load **Safetensors** directly into **MaxText / MaxDiffusion / Bonsai / EasyDeL / Keras 3**, or run PyTorch code via **`TorchTPU` OSS (`torch_tpu`, replacing deprecated `torch_xla`)** / **`torchax`**.
+2. **JAX 0.12.2 Compiler & Kernel Stack (Python 3.12–3.14)**: Runs on MLIR **Shardy** (retiring GSPMD and `jax_use_shardy_partitioner`), promotes `jax.pallas`, `jax.shard_map`, `jax.export`, and `jax.executor` (`@executor.jit` GPU Schedule Mode) to top-level, removes `pallas.triton`/`jaxlib.triton`, C++ `pmap` helpers (`device_put_sharded`/`replicated`, `PmapSharding`), and mandatory `scipy` runtime dependency (64-bit ILP64 LAPACK), and adds **Explicit Sharding** (`AxisType.Explicit`, `unreduced`/`reduced`), **First-Class VJP PyTrees** (`saveable_args`), per-function `compiler_options` (`CompilerEffortLevel`), `memory_kind="pinned_host"`, **Mutable Refs** (`jax.new_ref`), `dot_general_ext`, and **NVIDIA CuTe DSL**.
+3. **HF `transformers` v5 Flax Removal & `TorchTPU` OSS**: `transformers` v5 (Dec 2025) removed `Flax*` and `TF*` classes; load **Safetensors** directly into **MaxText / MaxDiffusion / Bonsai / `jax-llm-examples` / EasyDeL / Keras 3**, or run PyTorch code via **`TorchTPU` OSS (`torch_tpu`, replacing deprecated `torch_xla`)** / **`torchax`**.
 
 Stay at the highest abstraction that meets throughput targets, dropping down only at profiler-verified bottlenecks:
 
@@ -32,23 +33,24 @@ Stay at the highest abstraction that meets throughput targets, dropping down onl
 | :--- | :--- | :--- |
 | **High (Default)** | **JAX + XLA / Shardy** | Global array math + sharding specs; XLA fuses ops and Shardy distributes automatically. |
 | **Mid (Drop-in)** | **Tokamax / Qwix** | Autotuned kernels (Attention, MoE, TopK) and regex quantization without model rewrites. |
-| **Low (Hardware-Direct)** | **`jax.pallas` / CuTe DSL / `jax.ffi`** | Explicit TPU VMEM tiling, Hopper/Blackwell shared memory, or C++/CUDA FFI glue. |
+| **Low (Hardware-Direct)** | **`jax.pallas` / `@executor.jit` / CuTe DSL / `jax.ffi`** | Explicit TPU VMEM tiling, multi-stream GPU overlap, Hopper/Blackwell shared memory, or C++/CUDA FFI. |
 
 ## 3. Need-to-Stack Routing Table
 
 | Workload | Recommended 2026 Stack | Target Spoke Skill | Reference |
 | :--- | :--- | :--- | :--- |
 | **Custom single/multi-GPU models** | `jax>=0.12.2`, `flax.nnx` or `equinox`, `optax`, `orbax-checkpoint>=0.12.13`, `grain>=0.2.19`, Shardy, `jax.random.key`, `Pyrefly` + `Ruff` + `jaxtyping` | `jax-core-sharding`, `jax-training-stack` | [Matrix](references/stack-selection-matrix.md) |
-| **Large LLM / VLM pretraining** | **MaxText** / **Levanter**, **Cloud Pathways GA**, **Shardy** / `AxisType.Explicit`, **Orbax v1** (OCDBT), **Grain**, Optax Muon/Shampoo, **TPU7x Ironwood (`TP=2`)** / **TPU 8t** | `jax-training-stack`, `jax-core-sharding` | [Matrix](references/stack-selection-matrix.md) |
+| **Large LLM / VLM pretraining** | **MaxText** / **Levanter**, **`scaling-book`** Roofline/ICI math, **Cloud Pathways GA**, **Shardy** / `AxisType.Explicit`, **Orbax v1** (OCDBT), **Grain**, Optax Muon/Shampoo, **TPU7x (`TP=2`)** / **TPU 8t** | `jax-training-stack`, `jax-core-sharding` | [Matrix](references/stack-selection-matrix.md) |
 | **Video / image diffusion** | **MaxDiffusion** (2D Ulysses+Ring CP, Tokamax Ring Attention, SenCache/MagCache; **Ulysses CP + BF16** for `batch=1`) | `jax-training-stack`, `jax-kernels-perf` | [Matrix](references/stack-selection-matrix.md) |
 | **Post-training / RL / Agentic RL** | **Tunix** (SFT, Qwix LoRA/QLoRA, GRPO/GSPO, Agentic RL), **Cloud Pathways GA**, **`TPU Sync`**, **`llm-d 1.1`** time-slicing, **GKE Agent Sandbox GA**, **OpenRL** | `jax-training-stack`, `jax-serving-interop` | [Matrix](references/stack-selection-matrix.md) |
-| **Research / lightweight models** | **Bonsai** (`jax-ml/bonsai` NNX), **Equinox**, **Penzai/Treescope**, **Chex**, **`Pyrefly`** (or `Pyright` / `ty`) | `jax-training-stack` | [Matrix](references/stack-selection-matrix.md) |
+| **Research / pure-JAX reference models** | **Bonsai** (`jax-ml/bonsai` NNX), **`jax-llm-examples`** (`jax-ml/jax-llm-examples`), **Equinox**, **Penzai/Treescope**, **Chex**, **`Pyrefly`** (or `Pyright` / `ty`) | `jax-training-stack` | [Matrix](references/stack-selection-matrix.md) |
 | **SciML / differentiable physics** | **Equinox**, **Diffrax**, **Optimistix**, **Lineax**, **jaxtyping** + **Pyright**, **NumPyro** / **BlackJAX**, **MuJoCo MJX** / **Brax**, **NetKet**, **OTT-JAX** | `jax-training-stack`, `jax-core-sharding` | [Matrix](references/stack-selection-matrix.md) |
-| **Custom kernels / quantization** | **Tokamax** (`0.0.19+`), **Qwix** (`0.1.10+`; `QtProvider` QAT/QT, training-only **Stochastic Rounding**, `NVFP4BlockScaling`), **`jax.pallas`**, **`jax.executor`**, **CuTe DSL**, **`jax.ffi`** | `jax-kernels-perf` | [Matrix](references/stack-selection-matrix.md) |
+| **Custom kernels / quantization** | **Tokamax** (`0.0.19+`), **Qwix** (`0.1.10+`; `QtProvider` QAT/QT, training-only **SR**, `NVFP4BlockScaling`), **`jax.pallas`**, **`@executor.jit`**, **CuTe DSL**, **`jax.ffi`** | `jax-kernels-perf` | [Matrix](references/stack-selection-matrix.md) |
 | **LLM production & fleet serving** | **`llm-d 1.1`** (`GKE Inference Gateway`, E/P/D `DisaggregatedSet`, multi-cluster/QoS), **`TPU Sync`** (`0.1.1+`), **vLLM-JAX** / **SGLang-JAX** (or `*-TorchTPU`), **TPU7x / 8i / `8i Max` / `8tx`** | `jax-serving-interop` | [Matrix](references/stack-selection-matrix.md) |
 | **Native Python-free serving** | **`jax.export`** (StableHLO VHLO), **XLA Serving Engine (`XSE` / `xla-saved-model`)** + Orbax/TensorStore, **Direct PJRT C API** (C++/Rust/Go), **IREE** | `jax-serving-interop` | [Matrix](references/stack-selection-matrix.md) |
 | **Edge / on-device deployment** | **Qwix ODML + `ai_edge_jax` -> LiteRT (`ML Drift`) / LiteRT-LM** + **AI Edge Portal**, or **`jax.export` -> IREE** (`.vmfb`) | `jax-serving-interop`, `jax-kernels-perf` | [Matrix](references/stack-selection-matrix.md) |
 | **PyTorch / HF interop** | **`TorchTPU` OSS** (`torch_tpu`, `device_map="tpu"`, `TorchTitan`, `vLLM-TorchTPU`), **`torchax`** (staged port), **Safetensors** (`Orbax v1`), **EasyDeL**, **Bonsai**, **Keras 3** | `jax-serving-interop` | [Matrix](references/stack-selection-matrix.md) |
+| **Testing, JIT debugging & benchmarking** | `pytest` (`jax_num_cpu_devices=8`, strict guards), **Chex**, **Hypothesis**, `check_grads` (`x64`), **`checkify`**, Pallas `interpret=True`, `JAX_EXPLAIN_CACHE_MISSES=1`, `eqn_count_pprof` | `jax-testing-debugging` | [Principles](references/jax-engineering-principles.md) |
 | **Profiling & bottleneck triage** | **XProf** (<1% TPU overhead), **Ray on GKE + Managed XProf**, **NVIDIA JAX-Toolbox** (CUDA 12.9-13.x, PGLE, NVFP4) | `jax-kernels-perf` | [Freshness](references/doc-freshness-sources.md) |
 | **Legacy code modernization** | `scripts/audit_jax_project.py` + **Multi-Agent TF-to-JAX Playbook** or staged `TorchTPU`/`torchax` porting | `jax-advisor`, then spoke | [Migration](references/deprecation-migration-map.md) |
 
@@ -58,7 +60,7 @@ Full definitions and runnable patterns live in [references/jax-engineering-princ
 
 - **Golden Rule (`must` vs `should`)**: **`must`** rules protect trace-time soundness, removed APIs, silent resharding, precision drift, and async dispatch; **`should`** rules are strong defaults adapted to profiler evidence and local context. Apply spirit over letter—never run unsolicited repo-wide rewrites during surgical bug fixes.
 - **Architecture, Types & Lint (`J-JAX-SHAPED`, `J-SINGLE-PATH`, `J-FFI-BOUNDARY`, `J-STRONG-TYPES`)**: Separate domain math from Python loops/hidden state/global RNG; retire temporary `nnx.bridge`/`torchax` seams; keep compute out of `jax.ffi`/PJRT/XSE glue; pair **`Pyrefly`** (default static checker; **`Pyright`** for Equinox/SciML, **`ty`** for Astral `uv`+`ruff`+`ty` baselines) with **`jaxtyping` + `beartype`** (`pytest --jaxtyping-packages` or outermost `@jax.jit` above `@jaxtyped`, never `from __future__ import annotations`), **`Ruff`** (`select=["E","F","I","UP","B"]` w/ `B023`, `ignore=["F722","E731","E741"]`, leading space `" dim"` for 1D shapes), `jax.eval_shape`, and `AxisType.Explicit`.
-- **Execution, Testing & Docs (`J-DOCUMENTED-MAGIC`, `J-SANS-IO-STEP`, `J-INVARIANT-TESTS`, `J-PROFILE-FIRST`, `J-ASYNC-HOTPATH`, `J-NO-META-DOCS`, `J-CONCISE-DOCS`)**: Document hardware/compiler constants; separate pure step math from Grain/Orbax/logging I/O and test sharding on CPU; test invariants (sharding parity, `check_grads`, `jax.export` round-trips, `assert_max_traces`); profile before dropping levels; ban `.item()`/`float()`/`np.asarray()`/`block_until_ready()`/`print()` inside `@jit`; write concise end-state docs.
+- **Execution, Testing & Docs (`J-DOCUMENTED-MAGIC`, `J-SANS-IO-STEP`, `J-INVARIANT-TESTS`, `J-PROFILE-FIRST`, `J-ASYNC-HOTPATH`, `J-NO-META-DOCS`, `J-CONCISE-DOCS`)**: Document hardware/compiler constants; separate pure step math from Grain/Orbax/logging I/O and test sharding on virtual CPU meshes (`jax_num_cpu_devices`); test invariants (sharding parity, `check_grads` in `x64`, `jax.export` round-trips, `assert_max_traces`, `checkify`, Pallas `interpret=True`); profile before dropping levels; ban `.item()`/`float()`/`np.asarray()`/`block_until_ready()`/`print()` inside `@jit`; write concise end-state docs.
 
 ## 5. Critical Packaging Guardrail
 
@@ -74,7 +76,7 @@ pip install "jax>=0.12.2" "flax>=0.12.12" "optax>=0.2.9" "orbax-checkpoint>=0.12
 
 Flag these immediately and route legacy code through [Migration Map](references/deprecation-migration-map.md):
 
-- **HF `transformers` `Flax*` classes**: Removed in v5 -> Safetensors into Bonsai / MaxText / EasyDeL / Keras 3, or **`TorchTPU` OSS (`torch_tpu`)** / `torchax`.
+- **HF `transformers` `Flax*` classes**: Removed in v5 -> Safetensors into Bonsai / MaxText / `jax-llm-examples` / EasyDeL / Keras 3, or **`TorchTPU` OSS (`torch_tpu`)** / `torchax`.
 - **JetStream**: Archived read-only (Feb 1, 2026) -> **vLLM-JAX** / **SGLang-JAX** with **`llm-d 1.1` + `TPU Sync`**.
 - **JAXopt & `pytype`**: Both EOL / archived (`pytype` archived Mar 2026, Python `<=3.12`) -> **Optax** (`0.2.9`) / **Optimistix**, and **`Pyrefly`** (default) / **`Pyright`** / **`ty`** + **`jaxtyping`**.
 - **`PyTorch/XLA` (`torch_xla`) on Cloud TPU**: Officially deprecated (Oct 2026) -> **`TorchTPU` OSS (`torch_tpu`)**, **`torchax`**, or **Native JAX**.
@@ -82,7 +84,7 @@ Flag these immediately and route legacy code through [Migration Map](references/
 - **`jax2tf` -> TF Serving**: Legacy detour -> **XLA Serving Engine (`XSE` / `xla-saved-model`) + Orbax Serialization** or **Direct PJRT C API** (server); **Qwix ODML + LiteRT (`ML Drift`)** or **IREE** (edge).
 - **GSPMD & removed flags (`jax_use_shardy_partitioner`, `jax_use_simplified_jaxpr_constants`, `jax_accurate_default_erfc`)**: Retired / removed -> **Shardy** is standard; use `jax_embedded_constants_max_bytes=-1` to embed constants.
 - **Removed `pallas.triton` / `jaxlib.triton` & `jax.experimental.host_callback`**: Removed in JAX 0.12.x -> **`jax.pallas.mosaic_gpu`** (or `jax_triton`) and `jax.debug.callback` / `jax.experimental.io_callback`.
-- **Legacy `jax.pmap`, `jax.lax.psend`/`precv`, & `jax.experimental.{pallas,shard_map,export,thunky}`**: Use `jax.jit` + `NamedSharding` and top-level `jax.pallas`, `jax.shard_map`, `jax.export`, `jax.executor`.
+- **Legacy `jax.pmap`, `device_put_sharded`/`device_put_replicated`/`PmapSharding`, `with mesh:`, `psend`/`precv`, & `jax.experimental.{pallas,shard_map,export,thunky}`**: Use `jax.jit` + `NamedSharding`, `with jax.set_mesh(mesh):`, and top-level `jax.pallas`, `jax.shard_map`, `jax.export`, `jax.executor`.
 - **`jax.random.PRNGKey` & `register_custom_call_target`**: Use `jax.random.key` and `jax.ffi` (or **CuTe DSL**).
 
 ## 7. Objective JAX vs PyTorch Adoption Rubric

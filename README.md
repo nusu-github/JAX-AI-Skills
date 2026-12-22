@@ -15,7 +15,7 @@ It replaces outdated ecosystem priors (frozen `jax-ai-stack==2025.10.28`, archiv
 
 ### Design Principles
 
-- **Hub-and-Spoke Routing**: `jax-advisor` routes tasks to four focused spoke skills and curated `references/*.md` guides so agents load only the context a task requires.
+- **Hub-and-Spoke Routing**: `jax-advisor` routes tasks to five focused spoke skills and curated `references/*.md` guides so agents load only the context a task requires.
 - **JAX-Shaped Engineering (`J-*`)**: [`jax-engineering-principles.md`](skills/jax-advisor/references/jax-engineering-principles.md) codifies native JAX design standards (`must` soundness blockers vs. `should` defaults) -- pure step math, typed PyTrees, two-layer static + runtime type checking (`Pyrefly` + `jaxtyping`/`beartype` + `Ruff`), invariant testing, async hot loops, and single canonical paths.
 - **Static AST & Idiom Verification**: [`audit_jax_project.py`](skills/jax-advisor/scripts/audit_jax_project.py) checks dependency manifests, shell/config flags, and Python ASTs locally for retired packages, legacy APIs, and `@jit` / `jaxtyping` anti-patterns before changes are proposed.
 - **Live Upstream Doc Freshness**: [`fetch_jax_docs.py`](skills/jax-advisor/scripts/fetch_jax_docs.py) retrieves AI-ready upstream Markdown docs, `/llms.txt` indexes, GitHub `CHANGELOG.md` / `releases.atom` / `AGENTS.md` files, and live PyPI metadata on demand.
@@ -66,6 +66,7 @@ flowchart LR
     Hub --> Train["jax-training-stack"]
     Hub --> Perf["jax-kernels-perf"]
     Hub --> Serve["jax-serving-interop"]
+    Hub --> Test["jax-testing-debugging"]
     Agent["Agent: jax-architecture-reviewer"] --> Hub
 ```
 
@@ -78,30 +79,31 @@ flowchart LR
 | Skill | Path | Scope & Specialization |
 | :--- | :--- | :--- |
 | **`jax-advisor`** | [`skills/jax-advisor/SKILL.md`](skills/jax-advisor/SKILL.md) | **Hub router**: Maps workloads onto the late-2026 stack (`JAX 0.12.2+`), blocks `jax-ai-stack` & `pytype`, compares Native JAX vs. `torchax` vs. `TorchTPU` (`torch_tpu`), and houses [`jax-engineering-principles.md`](skills/jax-advisor/references/jax-engineering-principles.md) (`J-*`, `Pyrefly` + `Ruff` + `jaxtyping`) plus live doc routing. |
-| **`jax-core-sharding`** | [`skills/jax-core-sharding/SKILL.md`](skills/jax-core-sharding/SKILL.md) | **Core & Distributed**: Covers Shardy auto-sharding, Explicit Sharding (`AxisType.Explicit`), `jax.shard_map`, Ironwood `TPU7x` `TP=2`, batch=1 Ulysses context parallelism, `lax.fori_loop`, `jax.new_ref(..., grad=..., reread=...)`, `hijax`, typed PRNGs, and `Pyrefly`/`Ruff`/`Chex`/`jaxtyping`. |
-| **`jax-training-stack`** | [`skills/jax-training-stack/SKILL.md`](skills/jax-training-stack/SKILL.md) | **Models & Training**: Covers Flax NNX (`0.12.12+`), Equinox, Optax (`0.2.9`), Orbax v1 (`0.12.13+`), Grain (`0.2.19+`), Cloud Pathways GA (`JAX_PLATFORMS=proxy`, `pathwaysutils 0.1.15+`, suspend-resume & N-1 elasticity, colocated sidecars), 3-layer Goodput, MaxText/Bonsai/EasyDeL, Tunix RL, and SciML. |
-| **`jax-kernels-perf`** | [`skills/jax-kernels-perf/SKILL.md`](skills/jax-kernels-perf/SKILL.md) | **Kernels & Profiling**: Guides profiling via XProf (`2.24+`) and Ray/Managed XProf, Tokamax (`0.0.19+`) and Qwix (`0.1.10+`, `QtProvider`/`OdmlQatProvider`, training-only Stochastic Rounding, Blackwell `NVFP4`), `TPU7x` GA & 8th-gen Preview VMEM/CAE, top-level `jax.pallas` (`mosaic_gpu`), CuTe DSL (`4.9+`), `jax.ffi`, and `jax.executor`. |
+| **`jax-core-sharding`** | [`skills/jax-core-sharding/SKILL.md`](skills/jax-core-sharding/SKILL.md) | **Core & Distributed**: Covers Shardy auto-sharding, Explicit Sharding (`AxisType.Explicit`, `unreduced`/`reduced`, `with jax.set_mesh(mesh):`), `jax.shard_map`, first-class `jax.vjp` (`saveable_args`), `compiler_options`, `memory_kind="pinned_host"`, `TPU7x` `TP=2`, batch=1 Ulysses CP, `jax.new_ref`, `HiPrim`, `live_devices`/`thread_guard`, typed PRNGs, and `Pyrefly`/`Ruff`/`jaxtyping`. |
+| **`jax-training-stack`** | [`skills/jax-training-stack/SKILL.md`](skills/jax-training-stack/SKILL.md) | **Models & Training**: Covers Flax NNX (`0.12.12+`), Equinox, Optax (`0.2.9`), Orbax v1 (`0.12.13+`), Grain (`0.2.19+`), Cloud Pathways GA (`JAX_PLATFORMS=proxy`, `pathwaysutils 0.1.15+`, suspend-resume & N-1 elasticity, colocated sidecars), 3-layer Goodput, `scaling-book` Roofline/ICI math, MaxText/`jax-llm-examples`/Bonsai/EasyDeL, Tunix RL, and SciML. |
+| **`jax-kernels-perf`** | [`skills/jax-kernels-perf/SKILL.md`](skills/jax-kernels-perf/SKILL.md) | **Kernels & Profiling**: Guides profiling via XProf (`2.24+`) and Ray/Managed XProf, Tokamax (`0.0.19+`) and Qwix (`0.1.10+`, `QtProvider`/`OdmlQatProvider`, training-only Stochastic Rounding, Blackwell `NVFP4`), `TPU7x` GA & 8th-gen Preview VMEM/CAE, top-level `jax.pallas` (`pallas.jax.dev`, `mosaic_gpu`), `@executor.jit` GPU Schedule Mode, CuTe DSL (`4.9+`), and `jax.ffi`. |
 | **`jax-serving-interop`** | [`skills/jax-serving-interop/SKILL.md`](skills/jax-serving-interop/SKILL.md) | **Serving, Edge & Interop**: Covers `jax.export` (StableHLO), `TPU Sync` (`0.1.1+`), `llm-d 1.1`, `vLLM-JAX` (`tpu-inference`)/`SGLang-JAX`, `XSE` (`xla-saved-model`) / Direct PJRT C API, LiteRT `2.5+` (`ML Drift`), IREE, Orbax `SafetensorsLayout` (`F8_E8M0`), `TorchTPU` (`torch_tpu`) vs. `torchax` staged porting, and Keras 3. |
+| **`jax-testing-debugging`** | [`skills/jax-testing-debugging/SKILL.md`](skills/jax-testing-debugging/SKILL.md) | **Testing, Debugging & Benchmarking**: Covers `pytest`/`conftest.py` virtual multi-CPU meshes (`jax_num_cpu_devices`), strict guard fixtures, `check_grads` (`x64`), `Hypothesis`, `jax.experimental.checkify`, Pallas `interpret=True` CPU CI tests, Orbax/Grain resharded resume parity, `JAX_EXPLAIN_CACHE_MISSES=1` & `eqn_count_pprof` re-trace profiling, and 5-rule microbenchmarking. |
 
 ### Rules (`rules/`)
 
 | Rule | Trigger | Purpose |
 | :--- | :--- | :--- |
-| [`rules/jax-modern-standards.md`](rules/jax-modern-standards.md) | `glob` (`**/*.py, **/pyproject.toml, **/requirements*.txt`) | Enforces late-2026 JAX idioms, `J-*` engineering & typing/linting hygiene (`Pyrefly` + `Ruff` + `jaxtyping`), training-only Stochastic Rounding, and guards against `jax-ai-stack`, `pytype`, `torch_xla`, and deprecated/removed APIs (`Flax*`, `JetStream`, `JAXopt`, `pallas.triton`, `thunky`, `psend`/`precv`, `pmap`, `flax.linen`, `host_callback`, `jax2tf`). |
-| [`rules/jax-advisor-routing.md`](rules/jax-advisor-routing.md) | `model_decision` | Routes JAX architecture, library selection, migration, optimization, and deployment tasks through `jax-advisor` (resolving global-plugin skill paths safely), `audit_jax_project.py`, `J-*` engineering principles, spoke skills, and live doc verification. |
+| [`rules/jax-modern-standards.md`](rules/jax-modern-standards.md) | `glob` (`**/*.py, **/pyproject.toml, **/requirements*.txt`) | Enforces late-2026 JAX idioms, `J-*` engineering/testing/benchmarking & typing/linting hygiene (`Pyrefly` + `Ruff` + `jaxtyping`), training-only Stochastic Rounding, and guards against `jax-ai-stack`, `pytype`, `torch_xla`, and deprecated/removed APIs (`Flax*`, `JetStream`, `JAXopt`, `pallas.triton`, `thunky`, `psend`/`precv`, `pmap`, `device_put_sharded`, `with mesh:`, `flax.linen`, `host_callback`, `jax2tf`). |
+| [`rules/jax-advisor-routing.md`](rules/jax-advisor-routing.md) | `model_decision` | Routes JAX architecture, library selection, testing/debugging, migration, optimization, and deployment tasks through `jax-advisor` (resolving global-plugin skill paths safely), `audit_jax_project.py`, `J-*` engineering principles, spoke skills, and live doc verification. |
 
 ### Agents (`agents/`)
 
 | Agent | Mode | Purpose |
 | :--- | :--- | :--- |
-| [`agents/jax-architecture-reviewer.md`](agents/jax-architecture-reviewer.md) | Read-only (`sandbox`) | Audits dependencies, typing/linting (`Pyrefly`/`Ruff`/`jaxtyping`), sharding, Pathways/Goodput, training-only Stochastic Rounding, multi-agent TF-to-JAX migrations, kernels/observability, serving/edge topologies, and `J-*` engineering/testing hygiene in a structured report citing `DEPS-*`, `API-*`, `IDIOM-*`, and `J-*` IDs. |
+| [`agents/jax-architecture-reviewer.md`](agents/jax-architecture-reviewer.md) | Read-only (`sandbox`) | Audits dependencies, typing/linting (`Pyrefly`/`Ruff`/`jaxtyping`), sharding, Pathways/Goodput, training-only Stochastic Rounding, multi-agent TF-to-JAX migrations, kernels/observability, serving/edge topologies, and `J-*` engineering/testing/benchmarking hygiene in a structured report citing `DEPS-*`, `API-*`, `IDIOM-*`, and `J-*` IDs. |
 
 ### CLI Scripts (`scripts/` & `skills/jax-advisor/scripts/`)
 
 | Script | Purpose |
 | :--- | :--- |
-| [`skills/jax-advisor/scripts/audit_jax_project.py`](skills/jax-advisor/scripts/audit_jax_project.py) | AST + dependency/config scanner detecting `DEPS-001..004`, `API-001..015`, `IDIOM-001..004`, and modern late-2026 JAX signals with human-readable or JSON output. |
-| [`skills/jax-advisor/scripts/fetch_jax_docs.py`](skills/jax-advisor/scripts/fetch_jax_docs.py) | Fetches 21 curated AI-ready JAX doc endpoints (`/llms.txt`, `.md.txt`, Tokamax/StableHLO/XSE/LiteRT, `torchtpu-readme`, `tpu-sync-readme`, `ml-drift-readme`, `llm-d-readme`, upstream `AGENTS.md`/`CHANGELOG.md`/`releases.atom`, PyPI metadata) with offline `--list` and `--dry-run` modes. |
+| [`skills/jax-advisor/scripts/audit_jax_project.py`](skills/jax-advisor/scripts/audit_jax_project.py) | AST + dependency/config scanner detecting `DEPS-001..004`, `API-001..017`, `IDIOM-001..004`, and modern late-2026 JAX signals with human-readable or JSON output. |
+| [`skills/jax-advisor/scripts/fetch_jax_docs.py`](skills/jax-advisor/scripts/fetch_jax_docs.py) | Fetches 25 curated AI-ready JAX doc endpoints (`/llms.txt`, `.md.txt`, `pallas-docs`, `scaling-book`, `jax-whats-new`, `jax-llm-examples-readme`, Tokamax/StableHLO/XSE/LiteRT, `torchtpu-readme`, `tpu-sync-readme`, `ml-drift-readme`, `llm-d-readme`, upstream `AGENTS.md`/`CHANGELOG.md`/`releases.atom`, PyPI metadata) with offline `--list` and `--dry-run` modes. |
 | [`scripts/validate_plugin.py`](scripts/validate_plugin.py) | Zero-dependency validator checking `.antigravity-plugin/plugin.json` / `plugin.json` schema rules, SVG logo geometry, `SKILL.md` frontmatter/size/link budgets, rule glob/size/frontmatter rules (`AGENTS.md`/`GEMINI.md`), agent definitions, and relative Markdown links. |
 
 ---
@@ -118,6 +120,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/audit_jax_project.p
 # 3. Inspect curated live documentation sources (offline-safe catalog)
 PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --list
 PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source nvidia-jax-toolbox --dry-run
+PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source pallas-docs --dry-run
+PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source scaling-book --dry-run
 PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source tokamax-docs --dry-run
 PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source cloud-tpu-pytorch --dry-run
 PYTHONDONTWRITEBYTECODE=1 python3 skills/jax-advisor/scripts/fetch_jax_docs.py --source llm-d-readme --dry-run

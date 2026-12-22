@@ -35,11 +35,11 @@ def rebind_abstract_mesh(x):
     return jax.reshard(x, jax.P("flat", None)) * 2.0
 ```
 
-### `PartitionSpec` (`jax.P`), `NamedSharding`, and `unreduced`
+### `with jax.set_mesh(mesh):`, `PartitionSpec` (`jax.P`), and Autodiff `unreduced` Duality
 
-- Use `jax.P` (alias for `jax.sharding.PartitionSpec`). Trailing `None` axes can be omitted (`jax.P("data", None)` equals `jax.P("data")`), though writing `None` explicitly clarifies tensor rank.
-- Tuple entries shard one tensor axis across multiple mesh axes (e.g., `jax.P(("data", "fsdp"), "model")`).
-- **`unreduced` sharding** represents delayed distributed reductions (common in autodiff backward passes):
+- **Context manager (`with jax.set_mesh(mesh):`)**: Using `with mesh:` directly is **deprecated** since JAX `0.10.1`; always write `with jax.set_mesh(mesh):` (or call `jax.set_mesh(mesh)` globally).
+- **`PartitionSpec` (`jax.P`) equality**: Since JAX `0.10.0`, `PartitionSpec` objects no longer compare equal to raw Python `tuple`s (`jax.P("data", None) != ("data", None)`). Always compare against `jax.P(...)`. Trailing `None` axes can be omitted, and tuple entries shard one tensor axis across multiple mesh axes (`jax.P(("data", "fsdp"), "model")`).
+- **Explicit Sharding x Autodiff Duality (`unreduced` / `reduced`)**: In Explicit mode, cotangent shardings follow deterministically from primal shardings. When a forward primal (such as model weights) is **replicated** across `"data"`, its backward gradient is initially **`unreduced`** (a cross-device delayed sum without an immediate collective), letting you control exactly where `ReduceScatter` or `AllReduce` occurs via `jax.reshard`:
 
 ```python
 # Logical value is the sum of shards across the 'model' mesh axis without running all-reduce yet.
@@ -136,7 +136,7 @@ Since **JAX 0.9.2**, `jax.pmap` runs on top of `jax.jit(jax.shard_map(...))` and
 | :--- | :--- |
 | `jax.pmap(step, axis_name="batch")(params, batch)` with leading device dim `(num_devices, per_dev_bs, ...)` | Remove leading device dim; pass global batch `(global_bs, ...)` sharded via `NamedSharding(mesh, jax.P("dp", ...))` to `@jax.jit` |
 | `lax.pmean(grads, axis_name="batch")` inside `pmap` | Omit entirely under `jit` + Explicit/Auto Shardy (compiler averages replicated gradients), OR keep inside `jax.shard_map(..., in_specs=..., out_specs=...)` |
-| Host-local shard lists `[num_local_dev, ...]` | Stitch host-local arrays into one global `jax.Array` via `jax.make_array_from_process_local_data(sharding, local_arr)` |
+| Host-local shard lists `[num_local_dev, ...]` (`device_put_sharded` / `device_put_replicated` / `PmapSharding` were **removed** in JAX `0.10.0`) | Stitch host-local arrays into one global `jax.Array` via `jax.make_array_from_process_local_data(sharding, local_arr)` or `jax.device_put(arr, NamedSharding(...))` |
 
 ```python
 # Before (legacy):
@@ -163,7 +163,7 @@ def train_step(params, batch):
 
 ---
 
-## 5. Buffer Donation & Device-Local Layouts
+## 5. Buffer Donation, Host Offloading (`memory_kind`), `compiler_options`, & Layouts
 
 ### Zero-Copy Buffer Donation (`donate_argnums` / `donate_argnames`)
 
@@ -181,9 +181,36 @@ Donation rules:
 - As of **JAX `0.12.2+`**, donated input buffers (`donate_argnums` / `donate_argnames`) are **always marked deleted** after execution on CPU, GPU, and TPU even when XLA does not alias them to an output buffer. Never read donated Python references after the call returns.
 - Alternatively, pass a mutable `jax.ref.Ref` (from `jax.new_ref`) when updating buffers in-place across calls without explicit return plumbing.
 
-### Device-Local Layouts (`jax.experimental.layout`)
+### Memory Spaces & Native Host Offloading (`memory_kind="pinned_host"` / `"swap"`)
 
-When profiling shows HBM transpose overhead between a compile-once initializer and a hot loop, use `Format(Layout.AUTO)` during `.trace(...).lower().compile()` to inspect `exe.input_formats` and compile upstream steps with matching `out_shardings=arg_formats`, or constrain intermediates with `with_layout_constraint`.
+Every `NamedSharding` carries a `memory_kind` (`"device"` by default, `"pinned_host"` for pinned host DRAM, plus the transfer-only `"swap"` space exposed across CPU/GPU/TPU in JAX `0.12.2+`). Park optimizer state, frozen weights, or VJP residuals in host RAM and stream them through `@jax.jit` boundaries via `out_shardings`:
+
+```python
+s_dev = NamedSharding(mesh, jax.P("dp", None), memory_kind="device")
+s_host = s_dev.with_memory_kind("pinned_host")
+
+offload_to_host = jax.jit(lambda x: x, out_shardings=s_host)
+opt_state_host = offload_to_host(opt_state_dev)  # Device -> pinned host RAM
+```
+
+### Per-Function XLA Compiler Control (`compiler_options` & `CompilerEffortLevel`)
+
+Instead of mutating process-wide `XLA_FLAGS`, tune XLA effort levels or debug options on individual top-level `@jax.jit` functions (unknown flags fail immediately at compile time; nested `jit` or `grad` calls compose cleanly in `0.12.2+`):
+
+```python
+fast_step = jax.jit(
+    step_fn,
+    compiler_options={
+        "optimization_level": jax.CompilerEffortLevel.O3,
+        "xla_gpu_auto_spmd_partitioning_memory_budget_ratio": 0.85,
+    },
+)
+```
+
+### Device-Local Layouts & Multi-Controller Safety (`live_devices`, `thread_guard`)
+
+- **Device-Local Layouts (`jax.experimental.layout`)**: Use `Format(Layout.AUTO)` during `.trace(...).lower().compile()` to inspect `exe.input_formats` and eliminate HBM transpose overhead across compiled boundaries.
+- **Multi-Controller Safety**: In multi-process GPU jobs (on TPU, prefer Cloud Pathways), inspect `jax.live_devices()` for experimental fault-tolerant mesh rebuilding and wrap worker threads with `with jax.thread_guard():` to catch concurrent multi-thread device access races.
 
 ---
 
@@ -201,17 +228,17 @@ jax.set_mesh(ironwood_mesh)
 # Shard MoE/attention activations along ("fsdp", "cp", "tp") and expert weights along ("ep", "fsdp", "tp")
 ```
 
-### 6.2 Single-CPU Sharding Unit Tests & `lax.fori_loop` (Lightricks Pattern)
+### 6.2 Single-CPU Sharding Unit Tests (`jax_num_cpu_devices`) & `lax.fori_loop`
 
-Before reserving expensive TPU slices, follow **Lightricks** production video-diffusion practices to catch sharding bugs and trim XLA compile/HBM cost:
-1. **Unit-Test Sharding on a Single Cheap CPU**: Set `XLA_FLAGS="--xla_force_host_platform_device_count=8"` before importing `jax` and assert `NamedSharding` / `jax.typeof(...)` shapes under `jax.eval_shape` locally on CPU.
-2. **Collapse Repeated Blocks with `lax.fori_loop`**: Instead of unrolling N identical DiT/transformer layers in Python (which explodes XLA HLO size, compile times, and HBM buffers), stack layer parameters along axis `0` and execute with `jax.lax.fori_loop`. Benchmark final MFU against **MaxText** as a concrete reference baseline.
+Before reserving expensive TPU slices, follow **Lightricks** production video-diffusion practices (and `jax-testing-debugging`) to catch sharding bugs and trim XLA compile/HBM cost:
+1. **Unit-Test Sharding on a Single Cheap CPU**: Set `jax.config.update("jax_num_cpu_devices", 8)` (or `JAX_NUM_CPU_DEVICES=8`) in `tests/conftest.py` before `jax.devices()` initializes the backend, and assert `NamedSharding` / `jax.typeof(...)` shapes under `jax.eval_shape`.
+2. **Collapse Repeated Blocks with `lax.fori_loop`**: Instead of unrolling N identical DiT/transformer layers in Python (which explodes XLA HLO size, compile times, and HBM buffers), stack layer parameters along axis `0` and execute with `jax.lax.fori_loop`. Benchmark final MFU against **MaxText** and Roofline bounds from **`jax-ml/scaling-book`**.
 
 ```python
-# Run in unit tests BEFORE importing jax:
-# import os; os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+# Run in tests/conftest.py BEFORE calling jax.devices():
 import jax
 import jax.numpy as jnp
+jax.config.update("jax_num_cpu_devices", 8)
 
 def test_sharding_on_cpu():
   mesh = jax.make_mesh((4, 2), ("fsdp", "tp"))

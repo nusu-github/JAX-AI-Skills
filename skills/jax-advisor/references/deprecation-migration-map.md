@@ -32,6 +32,8 @@ python3 scripts/audit_jax_project.py /path/to/repo --fail-on error
 | **`jax.experimental.export` / raw `compiler_ir()`** | `API-011` | **Deprecated** / unversioned | Top-level **`jax.export`** (`Exported` + StableHLO VHLO bytecode; 6mo backward / 3wk forward `jaxlib`, 5yr/2yr StableHLO opset). |
 | **`jax.lax.psend` / `jax.lax.precv`** | `API-014` | **Deprecated** (JAX 0.12) | `jax.shard_map` collectives (`jax.lax.ppermute`, `all_to_all`, `psum_scatter`). |
 | **Legacy `jax.pmap`** | `API-005` | Unified onto `jit`+`shard_map` (0.9.2+; no implicit resharding) | `jax.jit` + `NamedSharding` (global array view) or `jax.shard_map` (explicit per-device collectives). |
+| **`jax.device_put_sharded` / `jax.device_put_replicated` / `jax.sharding.PmapSharding`** | `API-016` | **Removed** (JAX 0.10.0) | `jax.device_put(x, NamedSharding(mesh, spec))` or `jax.make_array_from_process_local_data`. |
+| **Direct `with mesh:` context manager** | `API-017` | **Deprecated** (JAX 0.10.1+; slated for removal) | **`with jax.set_mesh(mesh):`** (scoped, thread-safe) or module-level `jax.set_mesh(mesh)`. |
 | **`jax.random.PRNGKey`** | `API-009` | **Legacy untyped key** | **`jax.random.key`** (typed key arrays). |
 | **Legacy XLA custom call (`register_custom_call_target`)** | `API-010` | **Replaced** | **`jax.ffi`** (`jax.ffi.ffi_call` / `register_ffi_target`) or **NVIDIA CuTe DSL** (`cutlass.jax.cutlass_call`). |
 | **`from __future__ import annotations` with runtime `jaxtyping`** | `IDIOM-004` | **Breaks runtime/trace-time shape checks** | Remove `__future__.annotations` in `jaxtyping`-checked modules (Python 3.12-3.14; PEP 649 in 3.14) and keep `FA` off in Ruff. |
@@ -67,30 +69,35 @@ class ModernMLP(nnx.Module):
         return self.fc2(nnx.relu(self.fc1(x)))
 ```
 
-### 2.2 `pmap` / `experimental.shard_map` -> `jit` + `NamedSharding` / `jax.shard_map`
+### 2.2 `pmap` / `device_put_sharded` / `with mesh:` -> `jit` + `NamedSharding` / `with jax.set_mesh(mesh):`
 
-Remove any `jax_use_shardy_partitioner` config updates (GSPMD is retired; Shardy is standard). Prefer `jax.jit` with `AxisType.Explicit` (`jax.typeof(x).sharding` catches implicit resharding at trace time) or top-level `jax.shard_map`:
+Remove any `jax_use_shardy_partitioner` config updates (GSPMD is retired; Shardy is standard), replace removed C++ `pmap` placement helpers (`jax.device_put_sharded`, `jax.device_put_replicated`, `PmapSharding`) with `jax.device_put(..., NamedSharding)`, and replace deprecated `with mesh:` blocks with `with jax.set_mesh(mesh):`:
 
 ```python
-# Before (legacy pmap + experimental.shard_map)
+# Before (legacy pmap + device_put_replicated + with mesh:)
 # jax.config.update("jax_use_shardy_partitioner", True)  # Retired no-op
 # from jax.experimental.shard_map import shard_map
-# out = jax.pmap(step)(replicated_state, sharded_batch)
+# replicated_state = jax.device_put_replicated(state, jax.local_devices())  # Removed
+# with mesh:  # Deprecated (API-017)
+#     out = jax.pmap(step)(replicated_state, sharded_batch)
 
 # After Option A: Global-view Explicit Sharding on Shardy
 import jax
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
 mesh = jax.make_mesh((4, 2), ("data", "model"), axis_types=(AxisType.Explicit, AxisType.Explicit))
-jax.set_mesh(mesh)
+replicated_sharding = NamedSharding(mesh, P())
 in_sharding = NamedSharding(mesh, P("data", None))
 
 @jax.jit
 def step(params, batch):
-    # jax.typeof(batch).sharding tracks layout at trace time
+    # jax.typeof(batch).sharding tracks layout (including unreduced/reduced) at trace time
     return params @ batch
 
+params_repl = jax.device_put(params, replicated_sharding)
 batch_sharded = jax.device_put(batch, in_sharding)
+with jax.set_mesh(mesh):
+    out = step(params_repl, batch_sharded)
 
 # After Option B: Top-level Manual Per-Device SPMD
 from functools import partial
@@ -131,10 +138,10 @@ import optimistix as optx
 sol = optx.minimise(loss_fn, optx.BFGS(rtol=1e-6, atol=1e-6), y0=init_params)
 ```
 
-### 2.5 HF `Flax*` (Removed in Transformers v5) -> Safetensors / `torchax` / Bonsai
+### 2.5 HF `Flax*` (Removed in Transformers v5) -> Safetensors / `torchax` / Bonsai / `jax-llm-examples`
 
 Because `transformers>=5.0` (Dec 2025) removed `FlaxAutoModel` and all `Flax*` classes:
-1. **Native JAX training/research**: Load `.safetensors` weights directly with **Orbax v1** (`CheckpointLayout`) into **Bonsai**, **MaxText**, **EasyDeL**, or **Keras 3**. Check tensor orientation carefully during conversion:
+1. **Native JAX training/research**: Load `.safetensors` weights directly with **Orbax v1** (`CheckpointLayout`) into **Bonsai**, **`jax-llm-examples`**, **MaxText**, **EasyDeL**, or **Keras 3**. Check tensor orientation carefully during conversion:
    - PyTorch `nn.Linear` `(out_features, in_features)` vs JAX/Flax `(in_features, out_features)` (requires `.T`).
    - PyTorch `Conv2d` `NCHW` `(out_c, in_c, kH, kW)` vs JAX/Flax `NHWC` / `(kH, kW, in_c, out_c)`.
    - Multi-head / GQA fused QKV projection splits and RoPE interleaved vs half-split conventions.
@@ -142,8 +149,8 @@ Because `transformers>=5.0` (Dec 2025) removed `FlaxAutoModel` and all `Flax*` c
 
 ### 2.6 Top-Level Pallas, `jax.executor`, `jax.export`, Typed PRNGs, `jax.ffi`, and Serving
 
-- **Pallas & Mosaic GPU**: Replace `from jax.experimental import pallas as pl` with `from jax import pallas as pl` (or `jax.pallas`). Because `jax.experimental.pallas.triton` and `jaxlib.triton` were **removed in JAX 0.12.2**, migrate GPU Pallas kernels to `jax.pallas.mosaic_gpu` or `jax_triton`.
-- **XLA GPU Thunks**: Replace deprecated `jax.experimental.thunky` with top-level `import jax.executor`.
+- **Pallas & Mosaic GPU (`https://pallas.jax.dev`)**: Replace `from jax.experimental import pallas as pl` with `from jax import pallas as pl` (or `jax.pallas`). Because `jax.experimental.pallas.triton` and `jaxlib.triton` were **removed in JAX 0.12.2**, migrate GPU Pallas kernels to `jax.pallas.mosaic_gpu` or `jax_triton`.
+- **XLA GPU Thunks & Schedule Mode**: Replace deprecated `jax.experimental.thunky` with top-level `import jax.executor` (`@executor.jit` for explicit multi-stream GPU overlap and NCCL collectives inside `@jax.shard_map`).
 - **Export**: Replace `jax.experimental.export` (or archiving `jit().lower().compiler_ir()`) with top-level `jax.export.export(...)` + `Exported.serialize()` / `mlir_module_serialized` (StableHLO VHLO bytecode).
 - **PRNG keys**: Replace `jax.random.PRNGKey(0)` with typed `jax.random.key(0)`.
 - **External C++/CUDA ops**: Replace legacy XLA `register_custom_call_target` with `jax.ffi.register_ffi_target` + `jax.ffi.ffi_call` (or `cutlass.jax.cutlass_call` via `nvidia-cutlass-dsl`).

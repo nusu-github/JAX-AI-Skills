@@ -107,12 +107,12 @@ def project(state: Weights, x: Float[Array, "b d_in"]) -> Float[Array, "b d_out"
   return jnp.dot(x, state.w, out_sharding=P("data", None))
 
 mesh = jax.make_mesh((1, 1), ("data", "model"), axis_types=(AxisType.Explicit, AxisType.Explicit))
-jax.set_mesh(mesh)
-out_aval = jax.eval_shape(
-    project,
-    Weights(jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=NamedSharding(mesh, P("model", None)))),
-    jax.ShapeDtypeStruct((2, 8), jnp.float32, sharding=NamedSharding(mesh, P("data", "model"))),
-)
+with jax.set_mesh(mesh):
+  out_aval = jax.eval_shape(
+      project,
+      Weights(jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=NamedSharding(mesh, P("model", None)))),
+      jax.ShapeDtypeStruct((2, 8), jnp.float32, sharding=NamedSharding(mesh, P("data", "model"))),
+  )
 ```
 
 <a id="J-DOCUMENTED-MAGIC"></a>
@@ -127,14 +127,14 @@ Document *why* each hardware- or compiler-coupled constant was chosen and *what 
 
 **Why:** Coupling compiled step functions to filesystems, dataloaders, or remote logging prevents fast local CPU tests and tangles compilation boundaries with side effects.
 
-Keep `loss_fn`, `train_step`, and `eval_step` strictly pure over PyTrees and arrays (`(state, batch, key) -> (next_state, metrics)`). Run **Grain** pipelines, **Orbax v1** / GCS / Lustre checkpoints, and telemetry logging outside `@jax.jit`. This enables fast local distributed CPU tests via `XLA_FLAGS="--xla_force_host_platform_device_count=8"` (set before `import jax`) or `chex.set_n_cpu_devices(8)`.
+Keep `loss_fn`, `train_step`, and `eval_step` strictly pure over PyTrees and arrays (`(state, batch, key) -> (next_state, metrics)`). Run **Grain** pipelines, **Orbax v1** / GCS / Lustre checkpoints, and telemetry logging outside `@jax.jit`. This enables fast local distributed CPU tests via `jax.config.update("jax_num_cpu_devices", 8)` (or `JAX_NUM_CPU_DEVICES=8` before backend initialization).
 
 <a id="J-INVARIANT-TESTS"></a>
 ### J-INVARIANT-TESTS: Test Mathematical, Compilation, and Sharding Invariants — Never Tautologies (`must` / `should`)
 
 **Why:** Tests that mirror hardcoded constants or copy production formulas pass even when autodiff, sharding, or exports silently break.
 
-Verify behavioral invariants, numerical properties, and compilation contracts rather than restating formulas:
+Verify behavioral invariants, numerical properties, and compilation contracts rather than restating formulas (see [jax-testing-debugging](../../jax-testing-debugging/SKILL.md) for full `pytest` CI fixtures, `Hypothesis` property tests, `jax.experimental.checkify` functional runtime assertions, Pallas `interpret=True` + `pl.enable_debug_checks(True)` CPU testing, `eqn_count_pprof` re-trace diagnosis, and 5-rule microbenchmarking; note that `jax_debug_nans` / `jax_disable_jit` hang multi-controller collectives when only one host hits a NaN):
 
 ```python
 import chex
@@ -144,31 +144,37 @@ import jax.numpy as jnp
 import jax.test_util
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
-# Run with XLA_FLAGS="--xla_force_host_platform_device_count=4" (before import jax)
+# Configure virtual CPU devices in conftest.py before backend init:
+# jax.config.update("jax_num_cpu_devices", 8)  # or JAX_NUM_CPU_DEVICES=8
 def loss_fn(w, x):
   return jnp.mean(jnp.tanh(x @ w) ** 2)
 
 w = jnp.full((8, 4), 0.25, dtype=jnp.float32)
-x = jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 32.0
+x = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) / 64.0
 
-# (a) 1-device vs N-device NamedSharding numerical parity
+# (a) 1-device vs N-device NamedSharding numerical parity (scoped with jax.set_mesh)
 ref = loss_fn(w, x)
 mesh = jax.make_mesh((jax.device_count(),), ("data",), axis_types=(AxisType.Explicit,))
-sharded_out = jax.jit(loss_fn)(
-    jax.device_put(w, NamedSharding(mesh, P())),
-    jax.device_put(x, NamedSharding(mesh, P("data", None))),
-)
+with jax.set_mesh(mesh):
+  sharded_out = jax.jit(loss_fn)(
+      jax.device_put(w, NamedSharding(mesh, P())),
+      jax.device_put(x, NamedSharding(mesh, P("data", None))),
+  )
 chex.assert_trees_all_close(sharded_out, ref, atol=1e-5)
 
-# (b) Autodiff check (forward + reverse vs finite differences)
-jax.test_util.check_grads(loss_fn, (w, x), order=1, modes=("fwd", "rev"), atol=1e-3, rtol=1e-3)
+# (b) Autodiff check (forward + reverse vs finite differences in float64)
+with jax.enable_x64(True):
+  jax.test_util.check_grads(
+      loss_fn, (w.astype(jnp.float64), x.astype(jnp.float64)),
+      order=1, modes=("fwd", "rev"), atol=1e-5, rtol=1e-5,
+  )
 
 # (c) Eager / jit / jax.export StableHLO round-trip parity
 jit_fn = jax.jit(loss_fn)
 blob = jax.export.export(jit_fn)(w, x).serialize()
 chex.assert_trees_all_close(jit_fn(w, x), jax.export.deserialize(blob).call(w, x), atol=1e-6)
 
-# (d) Recompilation guard (max 1 trace) + finite output check
+# (d) Recompilation guard (@jax.jit outermost above assert_max_traces) + finite check
 guarded = jax.jit(chex.assert_max_traces(loss_fn, n=1))
 for scale in (1.0, 2.0):
   chex.assert_tree_all_finite(guarded(w, x * scale))

@@ -115,11 +115,33 @@ By default, Pallas kernels read/write HBM `Ref`s, causing extra HBM traffic for 
 - **Supported vs. Unsupported**: Pointwise ops, casts, broadcasts, transposes, `concatenate`/`split`, and full-block `reduce_sum` (e.g., RMSNorm) fuse cleanly. `lax.pad`, control flow (`scan`/`while`/`cond`), and `reduce_max`/`reduce_min` do not have default fuser rules—define `@fuser.custom_fusion` if custom block propagation is needed.
 - **Gotchas**: Unwrap `@jax.jit` via `inspect.unwrap` on the fusible path (`@jax.jit` rejects `fuser.Fusion` args), unwrap trivial 0-equation closures, and pair forward/backward fused blocks with `@jax.custom_vjp`.
 
-### 2.4 Pallas Mosaic GPU (`jax.pallas.mosaic_gpu`), Triton Removal & `jax.executor`
+### 2.4 Pallas Mosaic GPU (`pallas.jax.dev`), `interpret=True` CPU Tests, & `jax.executor` Schedule Mode
 
-- **Mosaic GPU (`jax.pallas.mosaic_gpu`)**: The active Pallas GPU backend targeting Ampere, Hopper (SM 9.0), and Blackwell (SM 10.0) with explicit GPU memory spaces (`SMEM`, `TMEM` on Blackwell, registers), TMA async copies (`copy_gmem_to_smem`), warpgroup/2CTA collective MMA (`wgmma`, `tcgen05_mma`), barriers, and atomics. Use `plgpu.kernel` and `jax.lax.axis_index()` / `axis_size()` (not `pl.program_id()`). Note: `mosaic_gpu` APIs evolve rapidly -- pin JAX versions when deploying custom Mosaic GPU kernels.
-- **Pallas Triton & `jaxlib.triton` Removed in JAX `0.12.2`**: `jax.experimental.pallas.triton` (`jax.pallas.triton`) and `jaxlib.triton` MLIR bindings were **removed in JAX `0.12.2`**. Migrate GPU Pallas kernels to **`jax.pallas.mosaic_gpu`** (or use standalone `jax-triton` / CuTe DSL).
-- **XLA GPU Thunk Splicing (`jax.executor`, Promoted in JAX `0.12.2`)**: Top-level **`jax.executor`** (promoted from deprecated `jax.experimental.thunky`) provides APIs to author, inspect, and splice XLA GPU `ThunkExecutor` programs when lower-level GPU schedule orchestration is required.
+- **Official Pallas Portal & CPU Testing (`https://pallas.jax.dev`)**: Consult `pallas.jax.dev` for TPU and Mosaic GPU guides. Always unit-test `pl.pallas_call` tiling and `BlockSpec` index maps on CPU CI using **`interpret=True`** inside `with pl.enable_debug_checks(True):` before benchmarking on TPU/GPU hardware (see `jax-testing-debugging`).
+- **Mosaic GPU (`jax.pallas.mosaic_gpu`) & Triton Removal (`0.12.2`)**: `jax.pallas.mosaic_gpu` is the active Pallas GPU backend targeting Ampere, Hopper (SM 9.0), and Blackwell (SM 10.0) (`SMEM`, `TMEM`, TMA `copy_gmem_to_smem`, `wgmma`, `tcgen05_mma`, `plgpu.kernel`). `jax.experimental.pallas.triton` and `jaxlib.triton` MLIR bindings were **removed in JAX `0.12.2`** (migrate to `jax.pallas.mosaic_gpu`, CuTe DSL, or standalone `jax-triton`).
+- **GPU Schedule Mode (`jax.executor` / `@executor.jit`, Promoted in JAX `0.12.2`)**: Between declarative `@jax.jit` array math and SM-level Pallas/CuTe kernels sits **Schedule Mode** (`import jax.executor as executor`), giving explicit Python control over XLA:GPU's runtime **Thunk** sequence, named CUDA streams, and NCCL collective overlap:
+  - **Multi-stream concurrency**: `tok = executor.async_start(fn, stream_id=1)` launches work on a secondary stream after recording a synchronization event; `executor.async_done(tok)` makes the active stream wait on completion.
+  - **Splicing & kernels**: Invoke declarative JAX or Pallas Mosaic GPU `plgpu.kernel` functions on `Ref` buffers via `executor.call_jax(fn, *refs)`, raw PTX via `executor.ptx_kernel(...)`, or XLA FFI targets via `executor.custom_call(...)`.
+  - **Per-GPU collectives inside `@jax.shard_map`**: `executor` operates per GPU; invoke `@executor.jit(scratch_shapes=...)` inside `@jax.shard_map` and overlap compute with `executor.all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `collective_permute`, and `executor.collective_group(fn)` (which brackets nested transfers in a single `ncclGroupStart`/`ncclGroupEnd`, e.g., bidirectional ring collective matmuls).
+
+```python
+import jax
+import jax.executor as executor
+import jax.numpy as jnp
+
+@executor.jit
+def overlapped_dual_stream(a_ref, b_ref, out_a_ref, out_b_ref):
+  tok_a = executor.async_start(
+      lambda: executor.call_jax(lambda x, o: o.__setitem__(..., jnp.exp(x[...])), a_ref, out_a_ref),
+      stream_id=1,
+  )
+  tok_b = executor.async_start(
+      lambda: executor.call_jax(lambda y, o: o.__setitem__(..., jnp.cos(y[...])), b_ref, out_b_ref),
+      stream_id=2,
+  )
+  executor.async_done(tok_a)
+  executor.async_done(tok_b)
+```
 
 ---
 

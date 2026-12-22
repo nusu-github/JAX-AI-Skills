@@ -134,6 +134,15 @@ RULE_RECOMMENDATIONS = {
         "in JAX 0.12.2. Use jax_embedded_constants_max_bytes=-1 to embed constants in "
         "HLO, and remove legacy erfc toggles."
     ),
+    "API-016": (
+        "jax.device_put_sharded, jax.device_put_replicated, and jax.sharding.PmapSharding "
+        "were removed in JAX 0.10.0. Use jax.device_put(x, NamedSharding(mesh, P(...))) "
+        "or jax.make_array_from_process_local_data."
+    ),
+    "API-017": (
+        "Using `with mesh:` directly as a context manager is deprecated since JAX 0.10.1. "
+        "Use `with jax.set_mesh(mesh):` instead."
+    ),
     "IDIOM-001": (
         "Host sync or print() directly inside a @jit-decorated function stalls async "
         "device dispatch or executes only at trace time (J-ASYNC-HOTPATH, J-JAX-SHAPED). "
@@ -195,6 +204,7 @@ MODERN_DEPENDENCY_PACKAGES = {
     "ruff": "ruff",
     "ty": "ty",
     "chex": "chex",
+    "hypothesis": "hypothesis",
     "torchax": "torchax",
     "torch-tpu": "torch_tpu",
     "xla-saved-model": "xla_saved_model",
@@ -663,6 +673,20 @@ def _check_canonical_symbol(
         modern_signals.add("tunix")
     elif symbol == "cutlass.jax" or symbol.startswith("cutlass.jax."):
         modern_signals.add("cutlass.jax")
+    elif symbol == "jax.experimental.checkify" or symbol.startswith(
+        "jax.experimental.checkify."
+    ):
+        modern_signals.add("checkify")
+    elif symbol == "jax.CompilerEffortLevel" or symbol.startswith(
+        "jax.CompilerEffortLevel."
+    ):
+        modern_signals.add("CompilerEffortLevel")
+    elif symbol == "jax.live_devices" or symbol.startswith("jax.live_devices."):
+        modern_signals.add("jax.live_devices")
+    elif symbol == "jax.thread_guard" or symbol.startswith("jax.thread_guard."):
+        modern_signals.add("jax.thread_guard")
+    elif symbol == "hypothesis" or symbol.startswith("hypothesis."):
+        modern_signals.add("hypothesis")
 
     # API deprecation rules
     if symbol.startswith("transformers."):
@@ -777,6 +801,29 @@ def _check_canonical_symbol(
                 line=line_no,
                 match=raw_match,
                 recommendation=RULE_RECOMMENDATIONS["API-014"],
+            )
+        )
+    elif symbol in {
+        "jax.device_put_sharded",
+        "jax.device_put_replicated",
+        "jax.sharding.PmapSharding",
+        "jax.PmapSharding",
+    } or symbol.startswith(
+        (
+            "jax.device_put_sharded.",
+            "jax.device_put_replicated.",
+            "jax.sharding.PmapSharding.",
+            "jax.PmapSharding.",
+        )
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-016",
+                severity="error",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-016"],
             )
         )
     elif symbol == "jax.pmap" or symbol.startswith("jax.pmap."):
@@ -1372,6 +1419,61 @@ def audit_python_file(
                 recommendation=RULE_RECOMMENDATIONS["IDIOM-004"],
             )
         )
+
+    mesh_constructor_symbols = {
+        "jax.sharding.Mesh",
+        "jax.Mesh",
+        "jax.make_mesh",
+        "jax.sharding.make_mesh",
+    }
+    mesh_type_symbols = {"jax.sharding.Mesh", "jax.Mesh"}
+    mesh_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if _resolve_attr_chain(node.value.func, aliases) in mesh_constructor_symbols:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        mesh_vars.add(tgt.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            is_mesh_call = (
+                isinstance(node.value, ast.Call)
+                and _resolve_attr_chain(node.value.func, aliases)
+                in mesh_constructor_symbols
+            )
+            is_mesh_ann = (
+                node.annotation is not None
+                and _resolve_attr_chain(node.annotation, aliases) in mesh_type_symbols
+            )
+            if is_mesh_call or is_mesh_ann:
+                mesh_vars.add(node.target.id)
+        elif isinstance(node, ast.arg) and node.annotation is not None:
+            if _resolve_attr_chain(node.annotation, aliases) in mesh_type_symbols:
+                mesh_vars.add(node.arg)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                ctx = item.context_expr
+                is_direct_mesh_call = (
+                    isinstance(ctx, ast.Call)
+                    and _resolve_attr_chain(ctx.func, aliases)
+                    in mesh_constructor_symbols
+                )
+                is_mesh_var = isinstance(ctx, ast.Name) and ctx.id in mesh_vars
+                if is_direct_mesh_call or is_mesh_var:
+                    ctx_src = (
+                        ast.unparse(ctx) if hasattr(ast, "unparse") else "mesh"
+                    )
+                    findings.append(
+                        Finding(
+                            rule_id="API-017",
+                            severity="warning",
+                            file=rel_file,
+                            line=node.lineno,
+                            match=f"with {ctx_src}:",
+                            recommendation=RULE_RECOMMENDATIONS["API-017"],
+                        )
+                    )
 
     _check_jit_idioms(tree, aliases, rel_file, findings)
 

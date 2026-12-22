@@ -85,12 +85,13 @@ def fused_moe_proj(x, rms_w, experts_w, group_sizes):
   return jax.nn.silu(out)
 ```
 
-## 4. Low-Level Kernels: `jax.pallas`, CuTe DSL, `jax.ffi` & `jax.executor`
+## 4. Low-Level Kernels & GPU Schedule Mode: `jax.pallas`, CuTe DSL, `jax.ffi` & `jax.executor`
 
-- **`jax.pallas` (top-level in JAX `0.12.2+`; `pallas.triton` & `jaxlib.triton` removed)**: TensorCore `jax.pallas.tpu` (`VMEM`/`SMEM`/`HBM` DMA pipelining via `pl.kernel` + `pltpu.emit_pipeline`), SparseCore `jax.pallas.tpu_sc` (`VectorSubcoreMesh`), **TPU 8i CAE** collectives (Pallas/Mosaic), `@fuser.fuse` VMEM prologue/epilogue fusion, and `jax.pallas.mosaic_gpu` (`plgpu.kernel`, TMA, 2CTA MMA). Migrate any remaining Triton GPU Pallas kernels to `jax.pallas.mosaic_gpu` (or external `jax-triton`).
+- **`jax.pallas` (`pallas.jax.dev`; top-level in JAX `0.12.2+`, `pallas.triton` & `jaxlib.triton` removed)**: TensorCore `jax.pallas.tpu` (`VMEM`/`SMEM`/`HBM` DMA pipelining via `pl.kernel` + `pltpu.emit_pipeline`), SparseCore `jax.pallas.tpu_sc` (`VectorSubcoreMesh`), **TPU 8i CAE** collectives, `@fuser.fuse` VMEM prologue/epilogue fusion, and `jax.pallas.mosaic_gpu` (`plgpu.kernel`, TMA, 2CTA MMA). Unit-test Pallas tiling/index maps on CPU CI without TPU/GPU hardware via `interpret=True` + `pl.enable_debug_checks(True)` (see `jax-testing-debugging`).
+- **`jax.executor` ("Schedule Mode" -- 3rd Level of GPU Control, Promoted in `0.12.2`)**: Between declarative `@jax.jit` and SM-level kernels sits **`@executor.jit`** (`import jax.executor as executor`), programming the XLA:GPU runtime thunk schedule directly from Python with mutable `Ref`s, multi-stream events (`executor.async_start` / `async_done`), grouped NCCL collectives (`executor.collective_group`, `collective_permute`, `all_reduce`), and spliced `executor.call_jax` / `ptx_kernel` / `custom_call` inside `@jax.shard_map`.
 - **NVIDIA CuTe DSL (`nvidia-cutlass-dsl[cu13]>=4.9.0`, CUTLASS 4.4+)**: Author `@cute.kernel` / `@cute.jit` in Python; invoke via `cutlass.jax.cutlass_call` with `jit`, `shard_map`, `vmap`, and `jax.export`.
-- **`jax.ffi` & `jax.executor` (`0.12.2+`)**: Typed C++/CUDA FFI (`jax.ffi.ffi_call`, `register_ffi_target`, including `float8_e5m3fnu` in `0.12.2`) replacing legacy XLA custom calls; wrap in `HiPrim` + `shard_map`. Use top-level **`jax.executor`** (promoted from `jax.experimental.thunky` in `0.12.2`) to author, inspect, and splice XLA GPU `ThunkExecutor` programs. Keep domain math out of FFI glue (`J-FFI-BOUNDARY`).
-- **Document Hardware & Compiler Constants (`J-DOCUMENTED-MAGIC`)**: Comment *why* Pallas `block_shape`/VMEM tile sizes, `XLA_FLAGS`, and quantization epsilons were chosen and what breaks if altered (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
+- **`jax.ffi` (`0.12.2+`)**: Typed C++/CUDA FFI (`jax.ffi.ffi_call`, `register_ffi_target`, including `float8_e5m3fnu`) replacing legacy XLA custom calls; wrap in `HiPrim` + `shard_map` and keep domain math out of FFI glue (`J-FFI-BOUNDARY`).
+- **Document Hardware & Compiler Constants (`J-DOCUMENTED-MAGIC`)**: Comment *why* Pallas `block_shape`/VMEM tile sizes, `compiler_options` / `XLA_FLAGS`, and quantization epsilons were chosen and what breaks if altered (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
 
 ## 5. Hardware Targeting Reference (Late 2026)
 
@@ -100,7 +101,7 @@ def fused_moe_proj(x, rms_w, experts_w, group_sizes):
 | **TPU7x Ironwood** | **GA (Mar 2026)**; Native **FP8 MXU** + SR; 192 GB HBM; 2 SparseCores (4 phys); `TP=2` dual-chiplet | Tokamax FP8 + `splash_attention`, **VMEM pipelining**, `tpu_sc`, Qwix `fp8` |
 | **TPU 8t / 8tx (2026)** | **Preview / Coming Soon**; **8t**: 9,600-chip 3D Torus, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs FP4, Virgo, TPUDirect; **8tx**: confidential **5th Gen AMD EPYC** | Tokamax MoE/Attn, `tpu_sc`, Qwix SR (`fp8`/`int8`/`int4`) |
 | **TPU 8i / 8i Max (2026)** | **Preview / Coming Soon**; **8i**: `Boardfly` (1,152 chips/Pod), 288 GB HBM, **384 MB SRAM**, **CAE**; **8i Max**: dual-chip (**2x compute/SRAM/HBM BW**) | Tokamax `batched_rpa` / MLA / fused MoE, CAE collectives, Qwix RTN inference |
-| **NVIDIA Hopper (SM 9.0)** | **GA**; FP8 / BF16; TMA + WGMMA; NVLink4 | `jax_optimization_level="O1"`, `NCCL_NVLS_ENABLE=1`, Mosaic GPU, CuTe DSL |
+| **NVIDIA Hopper (SM 9.0)** | **GA**; FP8 / BF16; TMA + WGMMA; NVLink4 | `jax_optimization_level="O1"`, `NCCL_NVLS_ENABLE=1`, Mosaic GPU, CuTe DSL, `@executor.jit` |
 | **NVIDIA Blackwell (SM 10.0)** | **GA**; **`NVFP4BlockScaling`** (auto backward SR + 16x16 RHT); 2CTA MMA | MaxText `te_nvfp4`, CuTe DSL, Mosaic GPU, `dot_general_ext`; command buffer `FUSION,CUSTOM_CALL` |
 
 ## 6. Anti-Pattern Checklist
@@ -113,5 +114,5 @@ def fused_moe_proj(x, rms_w, experts_w, group_sizes):
 
 ## 7. Deep-Dive Reference Guides
 
-- [pallas-cute-ffi.md](references/pallas-cute-ffi.md): Top-level `jax.pallas` (TensorCore, SparseCore, Mosaic GPU, Fuser API), NVIDIA CuTe DSL (`cutlass_call`), and `jax.ffi` + `HiPrim` patterns.
+- [pallas-cute-ffi.md](references/pallas-cute-ffi.md): Top-level `jax.pallas` (`pallas.jax.dev`, TensorCore, SparseCore, Mosaic GPU, Fuser API), **`jax.executor` Schedule Mode**, NVIDIA CuTe DSL (`cutlass_call`), and `jax.ffi` + `HiPrim` patterns.
 - [tokamax-qwix-xprof.md](references/tokamax-qwix-xprof.md): XProf, Ray on GKE Managed XProf, NVIDIA JAX-Toolbox/PGLE/NVFP4, Tokamax, 8th-Gen TPU/VMEM, Qwix, and Stochastic Rounding.

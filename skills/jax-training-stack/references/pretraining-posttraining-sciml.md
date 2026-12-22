@@ -61,13 +61,18 @@ Official JAX reference for large-scale diffusion training and inference:
   - Wrap stacked transformer/denoising blocks in **`jax.lax.fori_loop`** to shrink XLA compile times and peak HBM overhead.
   - Unit-test sharding logic on a **single cheap CPU** (via virtual CPU devices) before reserving TPU slices.
 
-### Bonsai, Levanter & EasyDeL (Research & Open-Science LLMs)
+### Roofline & Parallelism Math (`jax-ml/scaling-book`)
+
+Before locking in mesh dimensions (`FSDP`, `TP`, `EP`, `CP`, `PP`) for a multi-slice run, derive compute-vs-communication Roofline bounds using Google DeepMind's official textbook **"How To Scale Your Model"** (`https://jax-ml.github.io/scaling-book/`, `github.com/jax-ml/scaling-book`), covering TPU MXU/HBM/ICI/DCN arithmetic intensity, KV-cache capacity, and training/inference sharding tradeoffs.
+
+### `jax-llm-examples`, Bonsai, Levanter & EasyDeL (Pure-JAX & Research LLMs)
 
 After Hugging Face `transformers` v5 (Dec 2025) removed all `Flax*` model classes, use these native JAX alternatives:
 
 | Framework | Strengths & Ideal Use Case |
 | :--- | :--- |
-| **Bonsai (`jax-ml/bonsai`)** | Official `jax-ml` lightweight, hackable **Flax NNX** model collection (**Gemma 3**, **Qwen 3**, **Mamba-2**, **DINOv3**). Default starting point for small-to-medium research and custom architectures. |
+| **`jax-llm-examples` (`jax-ml/jax-llm-examples`)** | Official `jax-ml` minimal yet high-performance pure-JAX LLM implementations (**Gemma 4**, **DeepSeek R1**, **Llama 4 / 3**, **Qwen 3**, **Kimi K2**, **OpenAI GPT-OSS**, **NVIDIA Nemotron 3 Nano**) with multi-host TPU scripts. |
+| **Bonsai (`jax-ml/bonsai`)** | Official `jax-ml` lightweight, hackable **Flax NNX** model collection (**Gemma 3**, **Qwen 3**, **Mamba-2**, **DINOv3**). Ideal educational/research starting point for custom NNX architectures. |
 | **Levanter (`marin-community/levanter`)** | Built on **Haliax** named-axis tensors for bug-free sharding & tensor contractions; battle-tested for reproducible open-science LLM pretraining. |
 | **EasyDeL (`erfanzar/EasyDeL`)** | Tight Hugging Face Safetensors checkpoint compatibility with JAX/Flax NNX training, post-training, and serving utilities. |
 | **Keras 3 (`keras.distribution`)** | Multi-backend framework (`KERAS_BACKEND=jax`) when sharing code across JAX, PyTorch, and NumPy with concise data/model parallel distribution APIs. |

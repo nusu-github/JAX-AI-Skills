@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 
 
-USER_AGENT = "JAX-AI-Skills-DocFetcher/1.4 (+https://github.com/nusu-github/JAX-AI-Skills)"
+USER_AGENT = "JAX-AI-Skills-DocFetcher/1.5 (+https://github.com/nusu-github/JAX-AI-Skills)"
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_MAX_CHARS = 12000
 
@@ -194,6 +194,30 @@ DOCS_SOURCES: dict[str, DocSource] = {
         url="https://raw.githubusercontent.com/jax-ml/bonsai/main/README.md",
         category="models",
         description="jax-ml Bonsai lightweight Flax NNX model collection README.",
+    ),
+    "jax-llm-examples-readme": DocSource(
+        key="jax-llm-examples-readme",
+        url="https://raw.githubusercontent.com/jax-ml/jax-llm-examples/main/README.md",
+        category="models",
+        description="jax-ml high-performance pure-JAX LLM examples (Gemma 4, DeepSeek R1, Llama 4, Qwen 3, Kimi K2, GPT-OSS, Nemotron 3).",
+    ),
+    "scaling-book": DocSource(
+        key="scaling-book",
+        url="https://jax-ml.github.io/scaling-book/",
+        category="architecture",
+        description="Google DeepMind 'How To Scale Your Model' textbook on TPU/GPU Roofline, ICI/DCN comms, and LLM sharding math.",
+    ),
+    "pallas-docs": DocSource(
+        key="pallas-docs",
+        url="https://pallas.jax.dev/",
+        category="kernels",
+        description="Official Pallas kernel language portal covering TPU TensorCore/SparseCore, Mosaic GPU, BlockSpecs, and pipelining.",
+    ),
+    "jax-whats-new": DocSource(
+        key="jax-whats-new",
+        url="https://raw.githubusercontent.com/jax-ml/jax/main/docs/whats-new.md",
+        category="core",
+        description="Upstream JAX newly documented 101-601 guides (first-class VJPs, saveable_args, sharding-ad, HiPrim derivatives, compiler_options).",
     ),
 }
 

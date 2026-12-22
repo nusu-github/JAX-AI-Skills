@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "jax-ai-skills",
   "displayName": "JAX AI Skills",
-  "version": "1.4.0",
-  "description": "Late-2026 JAX AI Stack advisor: JAX 0.12.2+, Shardy, Flax NNX, Pathways, Orbax v1, Grain, Tokamax, Qwix, Pyrefly, TPU Sync, llm-d 1.1, vLLM-JAX/XSE.",
+  "version": "1.5.0",
+  "description": "Late-2026 JAX AI Stack advisor: JAX 0.12.2+, Shardy, Flax NNX, Pathways, Orbax v1, Grain, Tokamax, Qwix, Pallas, Pyrefly, testing, TPU Sync & llm-d 1.1.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Audit this JAX codebase for deprecated APIs (pmap, Linen, pytype, torch_xla, JAXopt, JetStream, pallas.triton) and configure Pyrefly, Ruff, and JAX 0.12.2+.",
+    "Audit this JAX codebase for deprecated APIs (pmap, with mesh, Linen, pytype, torch_xla, JAXopt, pallas.triton) and configure Pyrefly, Ruff, and JAX 0.12.2+.",
     "Design a distributed TPU/GPU training and serving architecture using Pathways, Shardy, Flax NNX, Optax, Orbax v1, Grain, TPU Sync, and llm-d 1.1 or vLLM-JAX/XSE.",
-    "Profile a JAX workload with XProf and choose between XLA/Shardy, Tokamax, Qwix quantization, Pallas kernels, CuTe DSL, or jax.ffi."
+    "Set up a pytest virtual multi-CPU sharding/invariant test suite (check_grads, checkify, Pallas interpret=True) and profile bottlenecks with XProf or eqn_count_pprof."
   ],
   "author": {
     "name": "nusu-github",
