@@ -44,6 +44,33 @@ Separate domain math from execution mechanics when porting or writing models. Ex
 | Per-step `.item()` / `print()` in `@jit`/hot loops | `jax.debug.callback`, cadence-throttled host reads, or 1-step async prefetch | Preserves asynchronous device dispatch (`IDIOM-001`, `IDIOM-006`, `must`) |
 | Manual `DataLoader` + DDP rank plumbing | **Grain** (`to_iter_dataset().batch()`, `IDIOM-011`) + global `NamedSharding` / **Shardy** | Gives deterministic checkpoint replay and compiler-managed collectives |
 
+#### `numpy` (`np`) vs. `jax.numpy` (`jnp`) Boundary Contract
+
+Keep both `import numpy as np` (compile-time static & host CPU eager work) and `import jax.numpy as jnp` (traced runtime XLA device work) distinct (`docs/tracing.md`, `docs/faq.rst`):
+
+- **Where to use `numpy` (`np`) / Python `math` (do NOT use `jnp`)**:
+  1. **Compile-time static shape, grid & FFI attribute math (`must`)**: Inside `@jax.jit`, `x.shape` is a static tuple, whereas `jnp.array(x.shape).prod()` produces a `JitTracer` (`TypeError: Shapes must be 1D sequences of concrete values of integer type`, while `jnp.prod(x.shape)` rejects tuples). Compute static `.reshape(...)` dimensions, Pallas `grid` / `BlockSpec` bounds, and static `jax.ffi` / `HiPrim` C scalars (`np.float32(eps)`) with **`math.prod(x.shape)`** or **`np.prod(x.shape)`**.
+  2. **Grain `mp_prefetch` workers, tokenization & small host CPU I/O (`should`)**: Grain `mp_prefetch` spawns worker subprocesses; calling `jnp` inside worker transforms initializes a separate PJRT client and triggers default GPU VRAM preallocation (`GPU_0_bfc`) in *every* worker (or contends for single-process TPU device locks), only to copy results back into host `SharedMemoryArray`. Keep Grain transforms, `.npz`/Safetensors staging, `jax.debug.callback` host handlers, and single-op CPU array glue in **`np`** (which also has lower per-op CPU dispatch overhead than eager JAX).
+  3. **Pre-sharding host staging & independent test oracles (`should`)**: Calling `jnp.zeros(huge_shape)` without `out_sharding=` allocates on `SingleDeviceSharding(devices()[0])` outside `jax.set_mesh`, and **replicates `P(None, None)` across every mesh device's HBM** inside `with jax.set_mesh(mesh):` (`AxisType.Explicit`). Stage unsharded host data in **`np`** before `jax.device_put(..., NamedSharding(mesh, P(...)))` / `make_array_from_process_local_data`, and write unit-test reference oracles in **`np` / `scipy` (`float64`)** rather than mirroring the same `jnp` ops.
+- **Where to use `jax.numpy` (`jnp`) & `jax.random` (`must`)**:
+  - All runtime array math and PRNG calls (`jax.random.key`) inside `@jax.jit`, `grad`, `vmap`, `shard_map`, and `lax.scan`/`cond` (`np.*` on `Tracer`s raises `TracerArrayConversionError`; `np.random.*` freezes a trace-time constant, `IDIOM-001`/`002`), keeping hot loops free of per-step `np.asarray(dev_arr)` D2H stalls (`IDIOM-006`).
+- **Two Boundary Traps**:
+  1. **Default `float64` truncation & `strict` `bfloat16`/`float16` promotion**: With default `jax_enable_x64=False`, JAX silently truncates incoming `np.float64` arrays (e.g., `np.ones((4,))`) to `float32`; adding that implicit `float32` to `bfloat16`/`float16` activations (or mixing `np.float64` with `jnp.float32` under `enable_x64(True)`) raises `TypePromotionError` under `jax.numpy_dtype_promotion("strict")` and skews `np` (`float64`) vs. `jnp` (`float32`) benchmarks. Always pass explicit `dtype=`.
+  2. **Closed-over `np.ndarray` constant freezing**: Closing over a host `np.ndarray` inside `@jax.jit` snapshots its initial values as an immutable HLO constant (later in-place `buf[:] = ...` Python mutations are ignored, and large arrays bloat HLO). Pass mutable data as traced arguments and cap accidental captures via `jax.config.update("jax_allowed_constants_max_bytes", ...)`.
+
+```python
+import math
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+@jax.jit
+def flatten_and_scale(x: jax.Array, scale: jax.Array) -> jax.Array:
+  flat_dim = math.prod(x.shape[1:])  # or int(np.prod(x.shape[1:])) — stays static!
+  # jnp.array(x.shape[1:]).prod() here would become a JitTracer and fail reshape()
+  return x.reshape((x.shape[0], flat_dim)) * scale
+```
+
 <a id="J-SINGLE-PATH"></a>
 ### J-SINGLE-PATH: Expose One Canonical Implementation Path (`should`)
 
