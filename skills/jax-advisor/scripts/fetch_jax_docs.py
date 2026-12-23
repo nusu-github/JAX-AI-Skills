@@ -58,7 +58,60 @@ DEPRECATED_PYPI_WARNINGS = {
     ),
     "ai-edge-torch": (
         "WARNING: ai-edge-torch is deprecated and renamed to litert-torch. Migrate to "
-        "litert-torch (or ai-edge-jax / ai-edge-litert for JAX)."
+        "litert-torch (or jax.export -> IREE / jax2tf -> ai-edge-litert for JAX)."
+    ),
+    "ai-edge-quantizer": (
+        "WARNING: ai-edge-quantizer is deprecated and archived (Nov 2026). Migrate to "
+        "litert-quantizer."
+    ),
+    "ai-edge-jax": (
+        "WARNING: ai-edge-jax is NOT published on PyPI (internal Google build target). "
+        "Use jax.export -> IREE or jax2tf -> SavedModel -> TFLiteConverter "
+        "(ai-edge-litert / litert-quantizer) in OSS."
+    ),
+    "aqtp": (
+        "WARNING: Google AQT (aqtp) is end-of-life. Migrate to Qwix (qwix>=0.1.10)."
+    ),
+    "aqt": (
+        "WARNING: PyPI 'aqt' is an unrelated Anki GUI package, and Google AQT (aqtp) "
+        "is end-of-life. Use Qwix (qwix>=0.1.10) for JAX quantization."
+    ),
+    "xpk": (
+        "WARNING: XPK (AI-Hypercomputer/xpk) was deprecated and archived in Nov 2026. "
+        "Migrate to Google Cloud Cluster Toolkit (GoogleCloudPlatform/cluster-toolkit)."
+    ),
+    "torchprime": (
+        "WARNING: torchprime was archived in March 2026 (not on PyPI). Migrate to "
+        "TorchTPU (torch-tpu) / TorchTitan."
+    ),
+    "penzai": (
+        "WARNING: google-deepmind/penzai was archived in June 2025 (frozen at 0.2.5). "
+        "Use standalone active treescope (0.1.11+) for visualization and flax.nnx or "
+        "equinox for models."
+    ),
+    "jraph": (
+        "WARNING: google-deepmind/jraph was archived in March 2024. Implement GNNs in "
+        "Flax NNX or Equinox."
+    ),
+    "tree-math": (
+        "WARNING: google/tree-math was archived in Dec 2024. Use jax.tree, optax.tree, "
+        "or equinox tree utilities."
+    ),
+    "neural-tangents": (
+        "WARNING: google/neural-tangents was archived in March 2024 (infinite-width "
+        "research reference only)."
+    ),
+    "jax-cfd": (
+        "WARNING: google/jax-cfd is officially unmaintained (see JAX-Fluids, PhiFlow, "
+        "or Exponax)."
+    ),
+    "simply": (
+        "WARNING: PyPI 'simply' (2016) is unrelated to google-deepmind/simply. Install "
+        "DeepMind Simply from https://github.com/google-deepmind/simply."
+    ),
+    "bayeux": (
+        "WARNING: PyPI 'bayeux' is unrelated to jax-ml/bayeux. Query or install "
+        "'bayeux-ml' on PyPI instead."
     ),
 }
 
@@ -260,6 +313,48 @@ DOCS_SOURCES: dict[str, DocSource] = {
         url="https://docs.kidger.site/jaxtyping/faq/",
         category="typing",
         description="jaxtyping FAQ (1D leading-space axis syntax, __future__.annotations pitfalls, Ruff F722, typechecker hooks).",
+    ),
+    "tpu-codesign-guide": DocSource(
+        key="tpu-codesign-guide",
+        url="https://raw.githubusercontent.com/AI-Hypercomputer/tpu-codesign/main/docs/guide.md",
+        category="architecture",
+        description="Google Cloud AI-Hypercomputer TPU Co-Design living guide (13 principles for Ironwood TPU7x & Trillium v6e, LatentMoE, FP8, VMEM).",
+    ),
+    "tpu-recipes-readme": DocSource(
+        key="tpu-recipes-readme",
+        url="https://raw.githubusercontent.com/AI-Hypercomputer/tpu-recipes/main/README.md",
+        category="tpu-docs",
+        description="AI-Hypercomputer Cloud TPU training, inference, RL, and microbenchmark reproduction recipes (Ironwood, Trillium, v5p, v5e).",
+    ),
+    "gpu-recipes-readme": DocSource(
+        key="gpu-recipes-readme",
+        url="https://raw.githubusercontent.com/AI-Hypercomputer/gpu-recipes/main/README.md",
+        category="gpu-docs",
+        description="AI-Hypercomputer Cloud GPU (A4X/GB200, A4/B200, A3 Ultra/Mega) reproducible JAX/MaxText training and serving recipes.",
+    ),
+    "transformer-engine-readme": DocSource(
+        key="transformer-engine-readme",
+        url="https://raw.githubusercontent.com/NVIDIA/TransformerEngine/main/README.rst",
+        category="kernels",
+        description="NVIDIA Transformer Engine (transformer_engine.jax) overview for Hopper/Blackwell FP8, MXFP8, NVFP4, and comm overlap.",
+    ),
+    "warp-jax-docs": DocSource(
+        key="warp-jax-docs",
+        url="https://raw.githubusercontent.com/NVIDIA/warp/main/docs/user_guide/interoperability/jax.rst",
+        category="kernels",
+        description="NVIDIA Warp official JAX FFI interoperability guide (wp.jax_kernel, wp.jax_callable, wp.from_jax; replaces removed wp.jax_experimental).",
+    ),
+    "metrax-readme": DocSource(
+        key="metrax-readme",
+        url="https://raw.githubusercontent.com/google/metrax/main/README.md",
+        category="training",
+        description="Google Metrax (google-metrax) JAX-native evaluation metrics library README (functional & metrax.nnx APIs).",
+    ),
+    "litert-jax-overview": DocSource(
+        key="litert-jax-overview",
+        url="https://ai.google.dev/edge/litert/models/convert_jax",
+        category="edge",
+        description="Official Google AI Edge LiteRT JAX conversion overview (OSS jax2tf -> SavedModel -> TFLiteConverter workflow).",
     ),
 }
 

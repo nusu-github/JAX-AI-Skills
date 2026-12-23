@@ -10,6 +10,7 @@ Use low-level hardware-direct programming only after **XProf** or **`nsys-jax`**
 | **`jax.pallas` (GPU)** | NVIDIA Ampere/Hopper/Blackwell | Mosaic GPU (`jax.pallas.mosaic_gpu`) | TMA async copies, warp specialization, 2CTA Blackwell MMA | Composes with `jax.jit` / `jax.shard_map` (Mosaic GPU APIs evolve fast) |
 | **Pallas Fuser** | TPU (`jax.pallas.fuser`) | `@fuser.fuse` / `@fuser.fusible` | Folds JAX prologues/epilogues into VMEM tiles with zero HBM round-trips | Forward fusion; wrap fwd+bwd in `@jax.custom_vjp` |
 | **NVIDIA CuTe DSL** | NVIDIA SM 8.0+ (CUDA 12.9-13.x) | Python `@cute.kernel` / `@cute.jit` | Full CUTLASS 4.4+ (`nvidia-cutlass-dsl 4.9+`) layouts, TMA/WGMMA, SM100 MMA | `cutlass.jax.cutlass_call` supports `@jax.jit`, `jax.shard_map`, `jax.vmap`, `jax.export` |
+| **NVIDIA Warp** | CPU & NVIDIA GPU (`warp-lang 1.20+`) | Python `@wp.kernel` -> `wp.jax_kernel` / `wp.jax_callable` | Differentiable physics, geometry, spatial queries & simulation kernels via `jax.ffi` | Composes with `@jax.jit`, `vmap`, `lax.scan`, `jax.shard_map`, and reverse-mode AD (*never use removed `wp.jax_experimental`*) |
 | **`jax.ffi` / `jax.executor`** | CPU, NVIDIA/AMD/Intel GPU, TPU | C++ / CUDA (`xla/ffi/api/ffi.h`) & GPU Thunks | Zero-rewrite integration of C++/CUDA kernels & XLA GPU `ThunkExecutor` splicing | Pair `ffi_call` with `@jax.custom_vjp`/`@jax.custom_jvp` (or experimental `jax.experimental.hijax.HiPrim`) + `jax.shard_map` |
 
 ---
@@ -106,6 +107,7 @@ def sc_gather(table: jax.Array, indices: jax.Array) -> jax.Array:
 1. **Push vs. Pull Stream Semaphores**: On `VectorSubcoreMesh`, push streams (`VMEM -> HBM / VMEM_SHARED / SMEM`) track only source reads via `src_sem` (`copy.wait_read()`); pass `sem=None` and call `copy.wait_write()` to fence destination writes. Pull streams (`HBM -> VMEM`) track destination writes via `sem` directly.
 2. **Zero-Copy Shared VMEM Slicing**: On hardware with `pltpu.VMEM_SHARED` (e.g., Ironwood / `TPU 8t`), DMA into `VMEM_SHARED` (minormost dim = `num_subcores * stripe_size`) and call `plsc.slice_subcore_vmem_from_shared(shared_ref)` flanked by `plsc.subcore_barrier()`. *(Note: `TPU 8i` retired SparseCore in favor of CAE.)*
 3. **Overlap TensorCore & SparseCore**: Place TensorCore and SparseCore kernels in the same `@jax.jit` function; XLA schedules them concurrently when data dependencies allow.
+4. **High-Level SparseCore Embedding Tables (`jax-ml/jax-tpu-embedding`, `0.2.0+`)**: Before writing raw `tpu_sc` Pallas kernels for DLRM/recommender embedding tables on `v5p`/`v6e`/`TPU7x`/`8t`, check **`pip install jax-tpu-embedding`** (**`SPAX`** SparseCore v2 API + host CSR input preprocessing; inspect `fetch_jax_docs.py --source jax-tpu-embedding-agents` — note its codebase avoids `jax.Array | jax.sharding.Sharding` union annotations and tracks experimental Python `3.14t` compatibility).
 
 ### 2.3 Pallas Fuser API (`jax.pallas.fuser`)
 
@@ -293,3 +295,31 @@ class MyKernelOp(HiPrim):
   def vjp_bwd_retval(self, res, ct):
     ...  # Return tuple of input cotangents
 ```
+
+### 4.3 Python GPU/CPU Simulation Kernels via NVIDIA Warp (`warp-lang 1.20+`)
+
+When authoring spatial, mesh/BVH, particle, or differentiable simulation kernels in Python for CPU and NVIDIA GPUs, use **NVIDIA Warp** (`pip install "warp-lang>=1.20.1"`), which lowers directly onto `jax.ffi` without C++ boilerplate.
+
+- **Critical API Migration (`API-023`)**: **`warp.jax_experimental` was deprecated in Warp 1.14 and completely removed in Warp 1.18.0.** Always use top-level **`wp.jax_kernel`**, **`wp.jax_callable`**, **`wp.from_jax`**, and **`wp.to_jax`**:
+
+```python
+import jax
+import jax.numpy as jnp
+import warp as wp
+
+@wp.kernel
+def scale_shift_kernel(x: wp.array(dtype=float), out: wp.array(dtype=float)):
+  tid = wp.tid()
+  out[tid] = 3.0 * x[tid] + 1.0
+
+jax_scale_shift = wp.jax_kernel(scale_shift_kernel)
+
+@jax.jit
+def apply_warp(x: jax.Array) -> jax.Array:
+  # Zero-copy XLA FFI execution on CPU or CUDA; composes with vmap, shard_map, and grad
+  return jax_scale_shift(x)[0]
+
+res = apply_warp(jnp.arange(64, dtype=jnp.float32))
+```
+
+- **Note on `nvmath-python`**: `NVIDIA/nvmath-python` (`1.1+`) targets NumPy/CuPy/PyTorch tensors and does **not** currently expose native `@jax.jit` tracing or `jax.ffi` primitives — use **`jax.numpy.fft` / `jax.scipy.linalg`**, **CuTe DSL (`cutlass.jax`)**, **`jax.pallas.mosaic_gpu`**, or **NVIDIA Warp** in JAX programs.

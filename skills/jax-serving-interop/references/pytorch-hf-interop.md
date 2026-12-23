@@ -17,7 +17,7 @@ In **December 2025**, Hugging Face `transformers` v5 removed all `Flax*` (`FlaxA
 
 ### 1.1 `TorchTPU` OSS (`torch_tpu`, Oct 2026) vs. `torchax` vs. Native JAX
 
-Co-developed with Meta and open-sourced in **October 2026** (`https://github.com/google-pytorch/torch_tpu`, `pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu` to pull CPU `torch` rather than CUDA `torch`; never mix public PyPI with private `--extra-index-url` registries), **`TorchTPU` OSS** brings native PyTorch (`eager` debug + `torch.compile`, `torch.device("tpu")`, `tpu_dist` distributed collectives) directly to Cloud TPUs, while **official Cloud TPU docs mark legacy `PyTorch/XLA` (`torch_xla`) deprecated** (and Preview **`google-pytorch/tpu-agent-suite`** accelerates PyTorch-on-TPU diagnostics). Choose the lowest-friction tier that satisfies your compiler and scaling requirements:
+Co-developed with Meta and open-sourced in **October 2026** (`https://github.com/google-pytorch/torch_tpu`, `pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu` to pull CPU `torch` rather than CUDA `torch`; never mix public PyPI with private `--extra-index-url` registries), **`TorchTPU` OSS** brings native PyTorch (`eager` debug + `torch.compile`, `torch.device("tpu")`, `tpu_dist` distributed collectives) directly to Cloud TPUs, replacing both **deprecated `PyTorch/XLA` (`torch_xla`)** and **archived `AI-Hypercomputer/torchprime`** (`DEPS-002`, archived Mar 2026), while **`google-pytorch/tpu-agent-suite`** (`https://github.com/google-pytorch/tpu-agent-suite`) bundles onboarding skills for Antigravity, Claude Code, and Codex. Choose the lowest-friction tier that satisfies your compiler and scaling requirements:
 
 | Dimension | `TorchTPU` OSS (`torch_tpu 0.3.0+`) | `torchax` (`google/torchax`) | Native JAX (Flax NNX / MaxText / Bonsai) |
 | :--- | :--- | :--- | :--- |
@@ -107,7 +107,8 @@ assert cos_sim > 0.9999 and top1_match > 0.99, f"Parity mismatch: cos={cos_sim},
 
 ## 4. Native JAX Model Sources (Post-Transformers v5)
 
-- **Bonsai (`jax-ml/bonsai`)**: Official `jax-ml` repository of minimal, hackable pure **Flax NNX** models (Qwen 3 in ~400 LOC, Gemma 3, Mamba-2, DINOv3, ViT, ConvNeXt, ResNet50). Ideal starting point for research, custom attention variants, and clean Safetensors weight loaders.
+- **Bonsai (`jax-ml/bonsai`) & `jax-llm-examples` (`jax-ml/jax-llm-examples`)**: Official `jax-ml` repositories — **Bonsai** provides hackable **Flax NNX** models (Qwen 3 in ~400 LOC, Gemma 3, Mamba-2, DINOv3), while **`jax-llm-examples`** provides high-MFU pure-JAX `@jax.shard_map` + Pallas/Tokamax models (Gemma 4, DeepSeek R1, Llama 4, Qwen 3, Kimi K2, GPT-OSS, Nemotron 3 Nano).
+- **DeepMind `Gemma` (`google-deepmind/gemma`, `gemma>=4.0.1`) & `Simply` (`google-deepmind/simply`)**: Official DeepMind JAX `gemma` package (`pip install gemma`) for multimodal Gemma inference/SFT, and `simply` for minimal self-contained LLM/RL research (*install `simply` from GitHub, not unrelated PyPI `simply`*).
 - **MaxText & MaxDiffusion (`AI-Hypercomputer/maxtext`, `AI-Hypercomputer/maxdiffusion`)**: Google Cloud production-scale pure JAX implementations with built-in HF Safetensors <-> Orbax converters, Shardy/Pathways parallelism, and Tokamax/Qwix integration (Gemma 4, DeepSeek-V3, Qwen 3/3.8, Olmo MoE, Kimi-K2/K3, Llama, Flux/Flux.2-Klein, Wan 2.1/2.2, LTX-2).
 - **EasyDeL (`erfanzar/EasyDeL`)**: Community ecosystem bridging HF Hub Safetensors configs directly into Flax NNX models with sharding, training, and inference utilities.
 
@@ -170,13 +171,13 @@ jax.config.update("jax_compilation_cache_dir", "gs://my-bucket/xla_cache")
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 2.0)
 ```
 
-> **Complementary Video Diffusion Tips (Lightricks)**: Unit-test sharding specs on **virtual multi-CPU devices** (`jax.config.update("jax_num_cpu_devices", 8)` or `JAX_NUM_CPU_DEVICES=8`, `IDIOM-009` — never a single CPU where `NamedSharding` and collectives degrade to no-ops) before reserving TPU slices, wrap denoising step loops in **`jax.lax.fori_loop`** to shrink XLA compile time and HBM overhead, and benchmark MFU against **MaxText** as a concrete baseline.
+> **Complementary Video Diffusion & Migration Verification Tips**: Unit-test sharding specs on **virtual multi-CPU devices** (`jax.config.update("jax_num_cpu_devices", 8)` or `JAX_NUM_CPU_DEVICES=8`, `IDIOM-009` — never a single CPU where `NamedSharding` and collectives degrade to no-ops) before reserving TPU slices, wrap denoising step loops in **`jax.lax.fori_loop`** to shrink XLA compile time and HBM overhead, benchmark MFU against **MaxText**, and gate full PyTorch-to-JAX ports with `torch`-free execution parity harnesses as formalized in **T2J-Bench (`google-research/t2j-bench`, `TWINHARNESS`)** (*targeting **`flax.nnx`** / **`equinox`** rather than T2J-Bench's legacy `flax.linen` training targets*).
 
 ---
 
-## 7. Keras 3 on JAX (`keras.distribution`)
+## 7. Keras 3 & KerasHub on JAX (`keras-hub 0.34+`, `keras.distribution`)
 
-When cross-framework portability across JAX, PyTorch, and TensorFlow is required, set `KERAS_BACKEND="jax"` **before importing `keras`**:
+After `transformers` v5 dropped `Flax*`, **`KerasHub`** (`keras-team/keras-hub`, `pip install "keras-hub>=0.34.1"`, unifying former KerasNLP and KerasCV) provides cross-framework pretrained text, vision, and audio models with built-in LoRA/PEFT and `keras.distribution` on JAX. Set `KERAS_BACKEND="jax"` **before importing `keras` or `keras_hub`**:
 
 ```python
 import os
@@ -184,10 +185,13 @@ os.environ["KERAS_BACKEND"] = "jax"
 
 import jax
 import keras
+import keras_hub
 
 # Distribute seamlessly across TPU/GPU devices backed by JAX SPMD / Shardy
 distribution = keras.distribution.DataParallel(devices=jax.devices())
 keras.distribution.set_distribution(distribution)
+
+lm = keras_hub.models.CausalLM.from_preset("gemma3_instruct_4b", dtype="bfloat16")
+lm.backbone.enable_lora(rank=8)
 # Use keras.distribution.ModelParallel + LayoutMap for tensor/pipeline parallelism
-# Use keras_rs.layers.DistributedEmbedding for TPU SparseCore recommendation tables
 ```

@@ -29,9 +29,22 @@ At superpod scale, shift reliability engineering from single-chip MTBF to **cube
 
 | Layer | Mechanism | Goodput Role |
 | :--- | :--- | :--- |
-| **1. Infrastructure** | **64-TPU Cubes + OCS network** | Routes around unhealthy cubes via rapid optical circuit reconfiguration without tearing down the fleet. |
+| **1. Infrastructure** | **64-TPU Cubes + OCS, Cluster Toolkit & `CHS`** | Provision fleets declaratively with **`GoogleCloudPlatform/cluster-toolkit`** (replacing archived **`XPK`**, `AI-Hypercomputer/xpk`), validate pre-flight node/ICI health non-destructively with **`GoogleCloudPlatform/cluster-health-scanner` (`CHS`)** (`bill_of_health.json`), and route around unhealthy cubes via OCS reconfiguration. |
 | **2. Framework** | **JAX + Cloud Pathways** | Live hot-swap, suspend-resume, and **elastic `N-1` slice resharding** from host-memory snapshots keep training advancing. |
-| **3. Application** | **Orbax + Grain** | **Orbax** continuous/multi-tier/emergency checkpointing (`0.12.13+`) + atomic **Grain** (`0.2.19+`) iterator offsets enable exact rewind. |
+| **3. Application** | **Orbax + Grain + `ml-goodput-measurement`** | **Orbax** continuous/multi-tier/emergency checkpointing (`0.12.13+`) + atomic **Grain** (`0.2.19+`) iterator offsets + **`ml-goodput-measurement`** timeline telemetry. |
+
+Instrument training loops with **`ml-goodput-measurement` (`pip install "ml-goodput-measurement>=0.3.0"`)** to attribute wall-clock time across productive Goodput vs. Badput causes (startup, XLA compile, data stall, checkpoint I/O, wasted disruption steps), and consult **`AI-Hypercomputer/tpu-recipes`** (Ironwood, Trillium, v5p, v5e) and **`AI-Hypercomputer/gpu-recipes`** (A4X/GB200, A4/B200, A3 Ultra) for validated baseline configs:
+
+```python
+from ml_goodput_measurement import goodput
+
+recorder = goodput.GoodputRecorder(job_name="maxtext-ironwood-run", logger_name="goodput_log", logging_enabled=True)
+recorder.record_job_start_time()
+recorder.record_tpu_init_start_time()
+# ... initialize jax.devices() / Pathways ...
+recorder.record_tpu_init_end_time()
+# Inside training loop: recorder.record_step_start_time(step)
+```
 
 ### 1.3 High-Speed AI Storage Tiers
 
@@ -64,11 +77,15 @@ Official JAX reference for large-scale diffusion training and inference:
   - Wrap stacked transformer/denoising blocks in **`jax.lax.fori_loop`** to shrink XLA compile times and peak HBM overhead.
   - Unit-test sharding logic via **virtual multi-CPU devices** (`jax.config.update("jax_num_cpu_devices", 8)`) before reserving TPU slices.
 
-### Roofline & Parallelism Math (`jax-ml/scaling-book`)
+### Roofline Math (`jax-ml/scaling-book`) & TPU Co-Design (`AI-Hypercomputer/tpu-codesign`)
 
-Before locking in mesh dimensions (`FSDP`, `TP`, `EP`, `CP`, `PP`) for a multi-slice run, derive compute-vs-communication Roofline bounds using Google DeepMind's official textbook **"How To Scale Your Model"** (`https://jax-ml.github.io/scaling-book/`, `github.com/jax-ml/scaling-book`), covering TPU MXU/HBM/ICI/DCN arithmetic intensity, KV-cache capacity, and training/inference sharding tradeoffs.
+1. **Roofline & Parallelism Math (`jax-ml/scaling-book`)**: Before locking in mesh dimensions (`FSDP`, `TP`, `EP`, `CP`, `PP`) for a multi-slice run, derive compute-vs-communication Roofline bounds using **"How To Scale Your Model"** (`https://jax-ml.github.io/scaling-book/`).
+2. **Hardware-Grounded Model Co-Design (`AI-Hypercomputer/tpu-codesign`, `ai-hypercomputer.github.io/tpu-codesign/`)**: Apply Google Cloud's 13 TPU7x (Ironwood) & v6e (Trillium) principles (`fetch_jax_docs.py --source tpu-codesign-guide`):
+   - **Shape rules (always adopt)**: Pad/align contracting & hidden dimensions to **multiples of 256** (MXU tiling), design for single-plan parallelism divisibility, and use static buffer shapes with SMEM dynamic-extent prefetching.
+   - **Architecture & numerics**: Prefer **LatentMoE** (compress token activations before cross-chip dispatch) + **Large Shared Expert** to mask routing imbalance, keep **FP8 quantization block sizes >= 512**, adopt **Hybrid Attention** (interleaving local/linear attention with global KV layers) to defeat the decode HBM bandwidth wall, and minimize exposed VPU elementwise overhead.
+   - **Systems execution**: Pair **`TP=2`** on Ironwood dual-chiplets with explicit Pallas **VMEM pipelining** (and account for Trillium `v6e`'s 32 GB HBM ceiling when sizing batch/KV tiles).
 
-### `jax-llm-examples`, Bonsai, Levanter & EasyDeL (Pure-JAX & Research LLMs)
+### `jax-llm-examples`, Bonsai, Simply, Gemma, SparseCore Embeddings & Recommenders
 
 After Hugging Face `transformers` v5 (Dec 2025) removed all `Flax*` model classes, use these native JAX alternatives:
 
@@ -76,9 +93,12 @@ After Hugging Face `transformers` v5 (Dec 2025) removed all `Flax*` model classe
 | :--- | :--- |
 | **`jax-llm-examples` (`jax-ml/jax-llm-examples`)** | Official `jax-ml` minimal yet high-performance pure-JAX LLM implementations (**Gemma 4**, **DeepSeek R1**, **Llama 4 / 3**, **Qwen 3**, **Kimi K2**, **OpenAI GPT-OSS**, **NVIDIA Nemotron 3 Nano**) with multi-host TPU scripts. |
 | **Bonsai (`jax-ml/bonsai`)** | Official `jax-ml` lightweight, hackable **Flax NNX** model collection (**Gemma 3**, **Qwen 3**, **Mamba-2**, **DINOv3**). Ideal educational/research starting point for custom NNX architectures. |
+| **Simply (`google-deepmind/simply`)** | Minimal, self-contained JAX codebase for frontier LLM/RL research iteration by humans and AI agents (includes `Amplio` long-horizon research harness). *Install from GitHub (`pip install -e .`); PyPI `simply` (`0.1.0.dev1`, 2016) is an unrelated package.* |
+| **Gemma (`google-deepmind/gemma`, `gemma>=4.0.1`)** | Official DeepMind JAX library (`pip install gemma`) for Gemma multimodal inference, SFT, and LoRA research (backed by **Kauldron** `kauldron>=1.4.4`; note Kauldron pulls heavier `tensorflow-cpu`/`xmanager` deps than standalone NNX). |
 | **Levanter (`marin-community/levanter`)** | Built on **Haliax** named-axis tensors for bug-free sharding & tensor contractions; battle-tested for reproducible open-science LLM pretraining. |
 | **EasyDeL (`erfanzar/EasyDeL`)** | Tight Hugging Face Safetensors checkpoint compatibility with JAX/Flax NNX training, post-training, and serving utilities. |
-| **Keras 3 (`keras.distribution`)** | Multi-backend framework (`KERAS_BACKEND=jax`) when sharing code across JAX, PyTorch, and NumPy with concise data/model parallel distribution APIs. |
+| **Keras 3 + KerasHub (`keras-hub>=0.34.1`)** | Multi-backend pretrained models + PEFT (`KERAS_BACKEND=jax`, `keras.distribution`) sharing one codebase across JAX, PyTorch, and TF. |
+| **`jax-tpu-embedding` (`0.2.0+`), RecML & Rax** | **`jax-tpu-embedding`** (`SPAX` v2 API) accelerates massive irregular embedding tables on TPU `v5p`/`v6e`/`TPU7x`/`8t` SparseCores (*not* `TPU 8i` CAE); **`AI-Hypercomputer/RecML`** provides HSTU/DLRM v2/SASRec recommender architectures (*check pinned legacy deps*); **`google/rax` (`0.4+`)** supplies pure-JAX Learning-to-Rank losses and NDCG/MRR metrics. |
 
 ---
 
@@ -130,6 +150,9 @@ Use **Equinox** + **jaxtyping** + **beartype** (`pytest --jaxtyping-packages`) a
 | **Diffrax** | Differential equations | GPU/TPU-parallel ODE, SDE, and CDE solvers (`Tsit5`, `Kvaerno5`, `Dopri5`), `SaveAt`, adaptive step sizing, and continuous-time / discretize-then-optimize adjoints. |
 | **Optimistix** | Nonlinear optimization | Nonlinear least squares (`LevenbergMarquardt`, `GaussNewton`), root finding (`Newton`, `Broyden`), minimization (`BFGS`, `LBFGS`), and **implicit differentiation** (`implicit_jvp`/`vjp`). |
 | **Lineax** | Linear systems & operators | Matrix-free linear operators (`lx.MatrixLinearOperator`, `lx.FunctionLinearOperator`) with LU, Cholesky, QR, SVD, CG, GMRES, and BiCGStab. |
+| **Quax (`nstarman/quax`, `0.4.7+`)** | Custom array multiple dispatch | `@quax.quaxify` runs standard JAX programs over custom array-like PyTrees (structured/symbolic matrices, physical units, function-level LoRA). |
+| **Interpax (`f0uriest/interpax`, `0.3.16+`)** | Differentiable interpolation | JIT/AD-compatible 1D-3D cubic/monotonic splines, Fourier, and RBF interpolation. |
+| **Sympy2jax (`patrick-kidger/sympy2jax`, `0.0.8+`)** | Symbolic-to-JAX modules | Compiles SymPy expressions into trainable `eqx.Module` PyTrees (*verify Python `>=3.12` wheel metadata constraints in isolated envs*). |
 
 ```python
 import diffrax
@@ -155,10 +178,12 @@ sol = diffrax.diffeqsolve(
 
 ### Domain De-Facto Standards
 
-- **Probabilistic Programming & Bayesian Inference**:
-  - **NumPyro**: Probabilistic modeling DSL with JAX-compiled NUTS/HMC, SVI, and effect handlers.
-  - **BlackJAX**: Composable, pure-functional MCMC / SMC / nested sampling kernels (`blackjax.nuts`, `blackjax.hmc`) for custom inference loops under `jax.jit` and `jax.vmap`.
-- **Physics & Robotics Reinforcement Learning**:
-  - **MuJoCo MJX** & **Brax**: Massively parallel, hardware-accelerated rigid-body physics (`vmap` over thousands of environments on a single GPU/TPU) for zero-copy RL rollouts.
-- **Quantum Many-Body Physics**: **NetKet** (Variational Monte Carlo, neural quantum states, QGT/SR solvers).
-- **Optimal Transport & Geometry**: **OTT-JAX** (differentiable Sinkhorn, Gromov-Wasserstein, Wasserstein barycenters).
+- **Probabilistic Programming, Distributions & Bayesian Inference**:
+  - **NumPyro** & **BlackJAX**: Probabilistic modeling DSL (`numpyro`) and composable pure-functional MCMC/HMC/SMC kernels (`blackjax`) under `jax.jit` and `jax.vmap`.
+  - **Distrax (`distrax>=0.1.9`)** & **Bayeux (`bayeux-ml>=0.1.15`)**: Lightweight JAX probability distributions and bijectors (**Distrax**), and unified multi-backend Bayesian inference across NumPyro/BlackJAX/Optax (**Bayeux** — *install `bayeux-ml` on PyPI, never unrelated `bayeux`*).
+- **Physics, Robotics Reinforcement Learning & Tree Search**:
+  - **MuJoCo MJX (`mujoco-mjx>=4.2`)**, **`mujoco_warp` (`mujoco-warp>=4.2`)**, **MuJoCo Playground (`playground>=1.1`)**, & **Brax**: Use **MJX** for pure-XLA/TPU `vmap` rigid-body physics, **`mujoco_warp`** (DeepMind + NVIDIA Newton) and **MuJoCo Playground** for high-throughput NVIDIA GPU Warp sim-to-real robotics tasks, and **Brax** for fast parallel RL baselines.
+  - **Mctx (`mctx>=0.0.71`)** & **RLax (`rlax>=0.1.9`)**: Vectorized, JIT-compiled Monte Carlo Tree Search (**Mctx**, AlphaZero/MuZero/inference-time search) and classical non-LLM RL value/policy building blocks (**RLax**; always use **Tunix** for LLM post-training and Agentic RL).
+- **Quantum, Fusion, Geometry & Archived Research Notes**:
+  - **NetKet** (neural quantum states & VMC), **OTT-JAX** (differentiable optimal transport), and **TORAX (`torax>=2.0.0`, `google-deepmind/torax`)** (differentiable 1D tokamak plasma transport in Equinox+JAX; *note `torax` still carries a transitive `jaxopt` dependency*).
+  - **Archived / Unmaintained Caveats**: Use standalone **`treescope` (`0.1.11+`)** for notebook PyTree visualization (`google-deepmind/penzai` is archived); implement GNNs in NNX/Equinox (`google-deepmind/jraph` is archived); use `jax.tree` / `optax.tree` (`google/tree-math` is archived); and prefer **JAX-Fluids / PhiFlow / Exponax** over unmaintained `google/jax-cfd`.

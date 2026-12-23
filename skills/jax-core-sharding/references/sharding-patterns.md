@@ -269,3 +269,7 @@ For continuous `batch=1` streaming generation (e.g., interactive real-time world
 | **Ring Attention** | Passes KV chunks sequentially around a `cp` ring | Optimal for massive offline contexts, but sequential ring hops add step latency for short real-time streaming chunks. |
 
 - **Real-time Streaming Rules**: Pair `batch=1` **Ulysses CP** with **native BF16** (preventing cross-chunk FP8 quantization drift across continuous rollout chunks) and **persistent XLA compilation caching** (`JAX_COMPILATION_CACHE_DIR`) for sub-minute worker restarts.
+
+### 6.4 Supercomputer / HPC MPI Collectives (`mpi4jax 1.0+`, `mpi4jax/mpi4jax`)
+
+Default to **`jax.jit` + Shardy (`AxisType.Explicit`)** and **`jax.shard_map`** over PJRT/NCCL/ICI for all standard ML, LLM, and Cloud TPU/GPU workloads. Reach for **`mpi4jax`** (`pip install "mpi4jax>=1.0.0"`) only on Slurm/MPI HPC supercomputers when coupling JAX PDE/CFD/FEM solvers to external Fortran/C++ MPI ranks or executing independent multi-process halo exchanges (`mpi4jax.sendrecv`, `allreduce`) inside `@jax.jit` with zero-copy CUDA/XPU MPI buffers and forward/reverse autodiff rules.

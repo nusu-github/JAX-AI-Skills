@@ -91,6 +91,34 @@ nnx_wrapped = nnx.bridge.ToNNX(legacy_linen, rngs=nnx.Rngs(0)).lazy_init(sample_
 # Or wrap a new NNX submodule inside a legacy Linen parent with nnx.bridge.ToLinen(...)
 ```
 
+### Standard JAX Evaluation Metrics: `Metrax` (`google-metrax 0.2.4+`, `google/metrax`)
+
+Use **Metrax** (`pip install "google-metrax>=0.2.4"`) for standardized, JIT- and sharding-compatible evaluation metrics across classification, regression, ranking/recommendation, and NLP/LLMs (`Accuracy`, `AUCPR`, `AUCROC`, `RMSE`, `NDCG`, `Perplexity`, `BLEU`, `ROUGE`). Metrax exposes both a stateless functional `clu`-compatible API (`from_model_output` / `merge` / `compute`) and a stateful **Flax NNX** wrapper (`metrax.nnx`):
+
+```python
+import flax.nnx as nnx
+import jax
+import metrax.nnx as mnnx
+
+class EvalMetrics(nnx.Object):
+  def __init__(self):
+    self.acc = mnnx.Accuracy()
+    self.loss = mnnx.Average()
+
+metrics = EvalMetrics()
+
+@nnx.jit
+def eval_step(model: nnx.Module, metrics: EvalMetrics, x: jax.Array, y: jax.Array):
+  logits = model(x)
+  preds = jax.numpy.argmax(logits, axis=-1)
+  loss = jax.numpy.mean((jax.nn.one_hot(y, logits.shape[-1]) - jax.nn.softmax(logits)) ** 2)
+  metrics.acc.update(predictions=preds, labels=y)
+  metrics.loss.update(values=loss)
+
+# Read host scalars only at epoch/eval boundaries (J-ASYNC-HOTPATH):
+# final_acc = float(metrics.acc.compute()); metrics.acc.reset()
+```
+
 ---
 
 ## 3. Equinox: Functional PyTree & SciML Standard
@@ -135,6 +163,7 @@ Optax (`0.2.9`) absorbed L-BFGS, projections, and optimization primitives from r
 - **Subnormal `eps` trace-time check (`0.2.9`)**: Scale transforms (`adam`, `adamw`, `rmsprop`, `adagrad`, etc.) raise an explicit trace-time error if a concrete `eps` underflows into a subnormal value for the optimizer state dtype (for example, `eps=1e-8` with `mu_dtype=jnp.float16`). Keep second moments in `float32`/`bfloat16` or set `eps >= 1e-7` for `float16` states.
 - **Muon (`optax.contrib.muon`)**: Applies Newton-Schulz orthogonalized momentum to 2D matrix parameters and automatically falls back to AdamW for embeddings/1D norms/biases (override with `muon_weight_mask` or `MuonDimensionNumbers` for >2D tensors). Widely used in MaxText LLM pretraining alongside **Shampoo**.
 - **L-BFGS (`optax.lbfgs`)**: Second-order quasi-Newton optimization with built-in zoom linesearch (`optax.value_and_grad_from_state`) for SciML, PINNs, and low-batch fine-tuning.
+- **K-FAC Second-Order Curvature (`google-deepmind/kfac-jax`, `kfac-jax>=0.0.8`)**: Kronecker-factored approximate curvature optimizer and Fisher estimator built on `optax` + `distrax` for PINNs, quantum variational Monte Carlo (FermiNet), and stiff curvature landscapes where first-order AdamW/Muon stalls.
 
 ---
 
@@ -145,7 +174,7 @@ Use the concise **`orbax.checkpoint.v1`** API (`from orbax.checkpoint import v1 
 - **Singular checkpoints (`ocp.save` / `ocp.load`)**: Use **`ocp.save(path, state)`** and **`ocp.load(path, abstract_state)`** (plus `save_async` / `load_async`, `save_checkpointables` / `load_checkpointables`, and `ocp.metadata`). Note that `save_pytree*`, `load_pytree*`, and `pytree_metadata` are **deprecated** in `orbax-checkpoint 0.12.13+`.
 - **Sequence-of-steps & Pathways snapshots (`0.12.13+`)**: `ocp.training.Checkpointer(directory)` defaults to `save_decision_policy=ContinuousCheckpointingPolicy()` for zero-idle async background saves, retention/GC, multi-tier / emergency checkpointing, `CompressionPreset` profiles, slice-0-down Pathways colocated save resilience, and `ocp.training.pathways.Snapshotter` for fast host-memory snapshots.
 - **Topology-agnostic resharding & casting**: Pass an `abstract_state` PyTree of `jax.ShapeDtypeStruct(..., sharding=NamedSharding(...))` (e.g., via `nnx.eval_shape`) to `ocp.load(...)` / `load_checkpointables(...)` so Orbax validates shapes/dtypes and streams directly into the target mesh without doubling peak HBM.
-- **OCDBT sizing heuristic**: OCDBT coalesces array shards into ~2 GiB chunks for large multi-host models (Llama 70B/405B+); for tiny single-host models, non-OCDBT avoids B+ tree merge overhead.
+- **OCDBT sizing & `TensorStore` (`google/tensorstore`, `tensorstore>=0.1.87`)**: Orbax v1 and XSE rely on **TensorStore**'s async C++/Python multi-dimensional storage engine (GCS, S3, local NVMe, optimistic concurrency, ACID transactions, **OCDBT**, and **Zarr v3**). OCDBT coalesces array shards into ~2 GiB chunks for large multi-host models (Llama 70B/405B+); for tiny single-host models, non-OCDBT avoids B+ tree merge overhead. TensorStore can also be queried directly (`import tensorstore as ts`) for out-of-core scientific volumes and sharded array datasets.
 - **Direct Safetensors loading (`SafetensorsLayout`)**: Supports `F8_E8M0` block-scaled FP8/MXFP8 metadata and header-cached parallel multi-file streaming via `CheckpointLayout.SAFETENSORS`:
 
 ```python
@@ -162,6 +191,8 @@ with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
 **Grain** provides pure-CPU, TF-free deterministic data loading (`MapDataset` for random-access sources like ArrayRecord, Bagz, Parquet, GCS; `IterDataset` for sequential streaming/batching) with Prometheus telemetry:
 
 - Always perform `.seed()`, `.shuffle()`, `.map()`, and `.mix()` on `MapDataset` **before** calling `.to_iter_dataset()` and `.batch()` (global out-of-core shuffle happens at the index level with negligible RAM).
+- **Random-access storage formats (`ArrayRecord` & `Bagz`)**: Prefer **`google/array_record`** (`pip install "array-record>=0.10.0"`, Riegeli-derived random-access replacement for sequential TFRecord) or **`google-deepmind/bagz`** (`pip install "bagz>=0.3.8"`, `bagz-gcs` for direct GCS indexed per-record compressed strings used by `gemma`) to back `grain.MapDataset`.
+- **On-device image transforms (`dm-pix`)**: Keep heavy decode/tokenization on CPU workers in Grain, and run differentiable or accelerator-batched image augmentations/color conversions inside `@jax.jit` / `jax.vmap` with **`google-deepmind/dm_pix`** (`pip install "dm-pix>=0.5.0"`; ignore legacy `pmap` snippets in older docs).
 - Use `grain.experimental.ElasticIterator` when resuming a run onto a different shard count or global batch size.
 - **Atomic checkpointing with Orbax**: Grain `DatasetIterator` implements `ocp.StatefulCheckpointable` (or `grain.checkpoint.CheckpointSave`/`CheckpointRestore` for Orbax v0 `Composite`), checkpointing index offsets alongside model/optimizer state so preemption or loss-spike rewind resumes at the exact record.
 

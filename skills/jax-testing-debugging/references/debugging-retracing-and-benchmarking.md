@@ -112,7 +112,7 @@ pprof -top /tmp/jax_ir/jax_*eqn_count_pprof
 pprof -http=localhost:8080 /tmp/jax_ir/jax_*eqn_count_pprof
 ```
 
-Any Python `for` loop unrolling thousands of equations appears immediately as a 95%+ flat bar pointing to the exact file and line number—replace it with `jax.lax.scan` or `jax.lax.fori_loop`.
+Any Python `for` loop unrolling thousands of equations appears immediately as a 95%+ flat bar pointing to the exact file and line number—replace it with `jax.lax.scan` or `jax.lax.fori_loop`. To inspect exported MLIR / StableHLO (`jax.export`) or `.tflite` subgraph structure visually, launch **`Model Explorer`** (`pip install "ai-edge-model-explorer>=0.2.0"`, `model-explorer model.mlir`).
 
 ---
 
@@ -167,3 +167,9 @@ def benchmark_jax_fn(fn, *args, warmup: int = 3, repeat: int = 20) -> dict[str, 
       "p95_ms": sorted(samples_ms)[int(0.95 * (len(samples_ms) - 1))],
   }
 ```
+
+### 4.2 Official Cloud TPU Hardware Benchmarking (`TPUMS`) & Pre-Flight Health (`CHS`)
+
+Before writing custom MXU, HBM, PCIe, ICI, or DCN microbenchmarks on Cloud TPUs (`TPU7x` Ironwood or `v6e` Trillium):
+1. **TPUMS (`AI-Hypercomputer/accelerator-microbenchmarks`, Python 3.12+ / JAX 0.12+)**: Run Google's official JAX-based TPU Microbenchmark Suite (`git clone https://github.com/AI-Hypercomputer/accelerator-microbenchmarks && pip install -e .`, `tpums` CLI), which handles JIT warmup, synchronization, XProf hardware counter capture, and CSV/JSON sweeps reporting achieved **TFLOPS** and **GB/s** as `%` of theoretical Roofline limits across GEMM, HBM STREAM, PCIe, ICI D2D/collectives, and DCN collectives.
+2. **Cluster Health Scanner (`GoogleCloudPlatform/cluster-health-scanner`, `CHS`)**: When isolating stragglers or bad slices across GKE, Slurm, or GCE VMs (`us-docker.pkg.dev/gce-ai-infra/chs/chs`), run non-destructive `CHS` checks (`bill_of_health.html` / `.json`) on idle nodes before attributing multi-host slowdowns to JAX/XLA regressions.

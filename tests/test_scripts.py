@@ -236,7 +236,7 @@ class TestScriptMetadata(unittest.TestCase):
             "AGENTS.md",
             "GEMINI.md",
             "DEPS-001..006",
-            "API-001..022",
+            "API-001..023",
             "IDIOM-001..012",
         ):
             self.assertIn(expected, templates_text)
@@ -1857,6 +1857,146 @@ class TestAuditJaxProject(unittest.TestCase):
                 all("shape_extensions" in f["recommendation"] for f in inv_findings)
             )
 
+    def test_v180_ecosystem_audit_rules_and_signals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. DEPS-002 (aqtp/aqt, xpk, ai-edge-quantizer, torchprime, ai-edge-jax) & API-023 (warp.jax_experimental)
+            eol_repo = Path(tmp) / "eol_and_warp"
+            eol_repo.mkdir()
+            (eol_repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "eol-v180"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "ml-dtypes>=0.7.0",\n'
+                '  "aqtp>=0.9.0",\n'
+                '  "xpk>=1.16.0",\n'
+                '  "ai-edge-quantizer>=0.10.0",\n'
+                '  "torchprime",\n'
+                '  "ai-edge-jax",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (eol_repo / "legacy_ops.py").write_text(
+                "import aqt\n"
+                "import ai_edge_jax\n"
+                "import warp as wp\n"
+                "from warp import jax_experimental\n\n"
+                "def bad_warp(k):\n"
+                "    _ = jax_experimental\n"
+                "    return wp.jax_experimental.jax_kernel(k)\n",
+                encoding="utf-8",
+            )
+            res_eol = run_cli(AUDIT_SCRIPT, str(eol_repo), "--json")
+            self.assertEqual(res_eol.returncode, 0, res_eol.stderr)
+            data_eol = json.loads(res_eol.stdout)
+            self.assertNotIn("litert", data_eol["modern_signals"])
+
+            deps_002 = [f for f in data_eol["findings"] if f["rule_id"] == "DEPS-002"]
+            self.assertEqual(len(deps_002), 7, deps_002)
+            self.assertTrue(all(f["severity"] == "error" for f in deps_002))
+
+            api_023 = [f for f in data_eol["findings"] if f["rule_id"] == "API-023"]
+            self.assertGreaterEqual(len(api_023), 2, api_023)
+            self.assertTrue(all(f["severity"] == "error" for f in api_023))
+            self.assertIn("warp.jax_kernel", api_023[0]["recommendation"])
+
+            # 2. Archived research packages (DEPS-003 INFO) + jax2tf LiteRT OSS bridge (API-007 INFO) pass --fail-on warning
+            info_repo = Path(tmp) / "archived_and_litert_bridge"
+            info_repo.mkdir()
+            (info_repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "info-only"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "ml-dtypes>=0.7.0",\n'
+                '  "penzai==0.2.5",\n'
+                '  "jraph",\n'
+                '  "tree-math",\n'
+                '  "neural-tangents",\n'
+                '  "jax-cfd",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (info_repo / "bridge.py").write_text(
+                "import penzai\n"
+                "import tree_math\n"
+                "import jax_cfd\n"
+                "from jax.experimental import jax2tf\n\n"
+                "def to_tf(fn):\n"
+                "    return jax2tf.convert(fn, with_gradient=False)\n",
+                encoding="utf-8",
+            )
+            res_info = run_cli(
+                AUDIT_SCRIPT, str(info_repo), "--json", "--fail-on", "warning"
+            )
+            self.assertEqual(res_info.returncode, 0, res_info.stdout + res_info.stderr)
+            data_info = json.loads(res_info.stdout)
+            deps_003 = [f for f in data_info["findings"] if f["rule_id"] == "DEPS-003"]
+            api_007 = [f for f in data_info["findings"] if f["rule_id"] == "API-007"]
+            self.assertEqual(len(deps_003), 8, deps_003)
+            self.assertTrue(all(f["severity"] == "info" for f in deps_003))
+            self.assertIn("treescope", deps_003[0]["recommendation"])
+            self.assertGreaterEqual(len(api_007), 1, api_007)
+            self.assertTrue(all(f["severity"] == "info" for f in api_007))
+            self.assertIn("TFLiteConverter", api_007[0]["recommendation"])
+
+            # 3. Modern v1.8.0 ecosystem packages & symbols emit 0 findings and populate modern_signals
+            mod_repo = Path(tmp) / "modern_v180"
+            mod_repo.mkdir()
+            (mod_repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "modern-v180"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "ml-dtypes>=0.7.0",\n'
+                '  "google-metrax>=0.2.4",\n'
+                '  "treescope>=0.1.11",\n'
+                '  "jax-tpu-embedding>=0.2.0",\n'
+                '  "ml-goodput-measurement>=0.3.0",\n'
+                '  "google-cloud-mldiagnostics>=1.0.14",\n'
+                '  "transformer-engine-jax>=2.22.0",\n'
+                '  "warp-lang>=1.20.1",\n'
+                '  "keras-hub>=0.34.1",\n'
+                '  "litert-quantizer>=0.13.0",\n'
+                '  "litert-cli>=0.4.0",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (mod_repo / "stack.py").write_text(
+                "import metrax.nnx as mnnx\n"
+                "import treescope\n"
+                "import jax_tpu_embedding\n"
+                "from ml_goodput_measurement import goodput\n"
+                "import google.cloud.mldiagnostics as mldiag\n"
+                "import transformer_engine.jax as te\n"
+                "import warp as wp\n"
+                "import keras_hub\n"
+                "import litert_quantizer\n\n"
+                "def bind_kernel(k):\n"
+                "    _ = (mnnx, treescope, jax_tpu_embedding, goodput, mldiag, te, keras_hub, litert_quantizer)\n"
+                "    return wp.jax_kernel(k)\n",
+                encoding="utf-8",
+            )
+            res_mod = run_cli(AUDIT_SCRIPT, str(mod_repo), "--json")
+            self.assertEqual(res_mod.returncode, 0, res_mod.stderr)
+            data_mod = json.loads(res_mod.stdout)
+            self.assertEqual(data_mod["findings"], [])
+            for expected_sig in (
+                "metrax",
+                "treescope",
+                "jax_tpu_embedding",
+                "goodput",
+                "mldiagnostics",
+                "transformer_engine",
+                "warp",
+                "keras_hub",
+                "litert",
+            ):
+                self.assertIn(expected_sig, data_mod["modern_signals"])
+
 
 def _make_mock_http_response(
     body: bytes, content_type: str = "application/json", charset: str = "utf-8"
@@ -1898,7 +2038,7 @@ class TestFetchJaxDocs(unittest.TestCase):
 
         sources = catalog["sources"]
         changelogs = catalog["changelogs"]
-        self.assertGreaterEqual(len(sources), 30)
+        self.assertGreaterEqual(len(sources), 37)
         self.assertGreater(len(changelogs), 0)
         for new_key in (
             "xla-serving-docs",
@@ -1906,6 +2046,13 @@ class TestFetchJaxDocs(unittest.TestCase):
             "tpu-inference-readme",
             "torchtpu-docs",
             "jaxtyping-faq",
+            "tpu-codesign-guide",
+            "tpu-recipes-readme",
+            "gpu-recipes-readme",
+            "transformer-engine-readme",
+            "warp-jax-docs",
+            "metrax-readme",
+            "litert-jax-overview",
         ):
             self.assertIn(new_key, sources)
 
@@ -2109,6 +2256,14 @@ class TestFetchJaxDocs(unittest.TestCase):
             ("tpu-raiden-jax", "tpu-sync-jax"),
             ("tpu-raiden-torch", "tpu-sync-torch"),
             ("ai-edge-torch", "litert-torch"),
+            ("ai-edge-quantizer", "litert-quantizer"),
+            ("ai-edge-jax", "NOT published on PyPI"),
+            ("aqtp", "Qwix"),
+            ("xpk", "Cluster Toolkit"),
+            ("torchprime", "TorchTPU"),
+            ("penzai", "treescope"),
+            ("simply", "google-deepmind/simply"),
+            ("bayeux", "bayeux-ml"),
         ):
             dry = run_cli(FETCH_SCRIPT, "--pypi", pkg, "--dry-run")
             self.assertEqual(dry.returncode, 0, dry.stderr)

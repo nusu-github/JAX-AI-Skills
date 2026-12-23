@@ -61,7 +61,7 @@ xprof --port=8791 /tmp/profile-data
 ### 1.3 Ray on GKE Observability + Managed XProf (Nov 30, 2026)
 
 - **Ray 2.56 / 2.58 + KubeRay 1.8 (`RayNodeEventForwarder`)**: Forwards Kubernetes Pod scheduling, eviction, preemption, and OOM events alongside node-level GPU/TPU/host hardware faults into the Ray Dashboard and structured Cloud Logging.
-- **Live Worker Profiling -> Managed XProf**: Trigger **on-demand JAX XLA profiler captures directly on live Ray TPU workers** and inspect them inside **GKE ML Diagnostics Managed XProf** via shareable trace URLs (no local TensorBoard or SSH tunneling required).
+- **Live Worker Profiling -> Managed XProf (`google-cloud-mldiagnostics 1.0.14+`)**: Install **`pip install "google-cloud-mldiagnostics>=1.0.14"`** (`AI-Hypercomputer/google-cloud-mldiagnostics`) to register ML runs, export OTel metrics, and trigger **programmatic or on-demand JAX XLA profiler captures directly on live GKE / Ray TPU workers** (MaxText, Tunix+Pathways RL, vLLM) into **GKE ML Diagnostics Managed XProf** via shareable trace URLs. *(Older `cloud-accelerator-diagnostics 0.1.1` only targets legacy Vertex AI TensorBoard uploads; prefer `google-cloud-mldiagnostics` on GKE and Cluster Director.)*
 - **Persistent XLA Compilation Caching**: Always set `JAX_ENABLE_COMPILATION_CACHE=yes` and `JAX_COMPILATION_CACHE_DIR` (`gs://...` or shared NVMe) across TPU/GPU training and real-time streaming jobs for sub-minute worker restarts and AutoPGLE executable reuse.
 
 ---
@@ -98,7 +98,26 @@ JAX_COMPILATION_CACHE_EXPECT_PGLE=yes nsys-jax -o trace.nsys-rep python train.py
 | **Memcpy Local P2P** | `--xla_gpu_use_memcpy_local_p2p=true` | Uses Copy Engine for intra-node single-process P2P transfers. |
 | **MaxText NVFP4 (Blackwell)** | `quantization=te_nvfp4` / `NVFP4BlockScaling` | Enables 16x16 Random Hadamard Transform + automatic backward **Stochastic Rounding (SR)**; pair with `remat_policy='minimal_with_context_and_quantization'`. |
 | **JAX 0.12.1+ Emulated BF16** | `DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` / `_X4` | Emulates BF16 matmul precision using 3 or 4 `float8_e4m3fn` products accumulated in FP32. |
-| **JAX 0.12.2+ Block Scaling & Sparsity** | `jax.lax.dot_general_ext` (`BlockScaling`, `StructuredSparsity`) | Extended contraction primitive passing MXFP8/NVFP4 block-scale and structured-sparsity operands directly to XLA. **Differentiation and batching (`vmap`) are NOT supported** (`jax/_src/lax/lax.py`) — inside training loops, use **Qwix** (`QtProvider` / `QtRule`) or wrap in `jax.custom_vjp` (or experimental `jax.experimental.hijax.HiPrim`). |
+| **JAX 0.12.2+ Block Scaling & Sparsity** | `jax.lax.dot_general_ext` (`BlockScaling`, `StructuredSparsity`) | Extended contraction primitive passing MXFP8/NVFP4 block-scale and structured-sparsity operands directly to XLA. **Differentiation and batching (`vmap`) are NOT supported** (`jax/_src/lax/lax.py`) — inside training loops, use **Qwix** (`QtProvider` / `QtRule`), **`transformer_engine.jax`**, or wrap in `jax.custom_vjp` (or experimental `jax.experimental.hijax.HiPrim`). |
+
+### 2.3 NVIDIA Transformer Engine (`NVIDIA/TransformerEngine`, `transformer-engine-jax 2.22+`)
+
+On Hopper, Ada, Blackwell, and Rubin GPUs, **`transformer_engine.jax`** (`pip install "transformer-engine[jax]>=2.22.0"` / `transformer-engine-jax`) is the upstream engine behind MaxText's `quantization=te_nvfp4`. It manages delayed/current scaling factors, `amax` histories, fused Attention/Linear/RMSNorm/MoE blocks, and TP/CP/EP collective overlap across **FP8**, **MXFP8**, and Blackwell **NVFP4**:
+
+```python
+import jax
+import jax.numpy as jnp
+import transformer_engine.jax as te
+from transformer_engine.common import recipe
+
+fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID, amax_history_len=16, amax_compute_algo="max")
+
+with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+  # Use te.flax.DenseGeneral / TransformerLayer or te.dense inside @jax.jit / Flax workflows
+  y = te.dense(x, kernel, bias=None)
+```
+
+- **When to pick `TransformerEngine` vs. `Qwix` vs. `Tokamax`**: Use **`TransformerEngine`** for GPU-specific FP8/MXFP8/NVFP4 Transformer/MoE training with hardware-tuned recipe/amax state and NCCL comm overlap; use **`Qwix`** for non-intrusive regex model-surgery quantization across **both Cloud TPUs and GPUs** (PTQ/QAT/QT/QLoRA/ODML); use **`Tokamax`** for drop-in Pallas/Mosaic TPU & GPU attention/MoE kernels.
 
 ---
 
@@ -144,7 +163,7 @@ with result:
 ### 3.3 Hardware & VMEM/CAE Targeting (`v5p`, `v6e`, `TPU7x` GA; `TPU 8t/8tx`, `TPU 8i/8i Max` Preview)
 
 - **TPU `v5p` (GA)**: 8,960 chips/Pod over a 3D torus, 95 GiB usable (96 GiB physical) HBM, 4 SparseCores/chip, and FP8 support.
-- **Ironwood (`TPU7x`, GA Mar 2026)**: First GA TPU with native **FP8 MXU** + hardware SR, 192 GB HBM, and 2 SparseCores (4 physical). Configure **`TP=2`** to saturate its dual-chiplet die-to-die interconnect alongside FSDP + EP + CP, **Tokamax** Splash Attention & Megablox GMM, and explicit **VMEM** pipelining.
+- **Ironwood (`TPU7x`, GA Mar 2026)**: First GA TPU with native **FP8 MXU** + hardware SR, 192 GB HBM, and 2 SparseCores (4 physical). Configure **`TP=2`** to saturate its dual-chiplet die-to-die interconnect alongside FSDP + EP + CP, **Tokamax** Splash Attention & Megablox GMM, and explicit **VMEM** pipelining. Follow **`AI-Hypercomputer/tpu-codesign`** (`fetch_jax_docs.py --source tpu-codesign-guide`): align dimensions to **256**, keep **FP8 block size >= 512**, and combine **LatentMoE + Large Shared Expert + Hybrid Attention**.
 - **`TPU 8t` & `TPU 8tx` (2026 Preview / Coming Soon)**: **8t** scales 3D Torus Superpods (up to 9,600 chips / 2 PB HBM, 216 GB HBM, 128 MB VMEM, 12.6 PFLOPs native **FP4**, 6,528 GB/s HBM BW, **SparseCore** retained, **Virgo Network**, **TPUDirect RDMA/Storage**, Arm Axion). **8tx** (Nov 2026) adds hardware-isolated confidential computing with **5th Gen AMD EPYC** host CPUs.
 - **`TPU 8i` & `TPU 8i Max` (2026 Preview / Coming Soon)**: **8i** uses **`Boardfly`** topology (1,152 chips/Pod, 288 GB HBM, **384 MB on-chip SRAM / VMEM**, 8,601 GB/s HBM BW, 10.1 PFLOPs FP4); **SparseCore is retired on 8i and replaced by the Collectives Acceleration Engine (CAE)** programmed via **Pallas/Mosaic**. **8i Max** (Nov 2026) packages dual 8i chips (**2x compute, 2x SRAM, 2x HBM bandwidth**) for ultra-long-context and multi-agent serving.
 
@@ -160,8 +179,8 @@ Qwix intercepts `dot_general`, `einsum`, and `conv_general_dilated` using regex 
 - **Numerics & Calibration**: Native `int4`, `int8`, `fp8`; emulated `int1`-`int7`, `nf4`; BF16 emulation presets (`DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3` and `_X4` in JAX `0.12.1+`); per-channel or sub-channel (`tiled_axes`); calibration via `absmax`, `minmax`, `rms`, `fixed`; algorithms **GPTQ**, **AWQ**, **SmoothQuant**; **KV-cache quantization** (`int8`, `fp8`, `int4`).
 - **XLA QAT vs. XLA QT vs. ODML `FakeQuant` (Critical Distinction)**:
   - **XLA QAT (`qwix.QtProvider` with `bwd_qtype=None`)**: Executes **real low-precision integer/FP8 contractions** in the forward pass (`dot_general` / `conv`) while keeping backward gradients in float STE -- making XLA QAT faster and more memory-efficient in forward execution than fake quantization, and safely supporting `grad`/`vmap` (whereas raw `jax.lax.dot_general_ext` has no autodiff or `vmap` rules).
-  - **XLA Quantized Training (`QT`, `qwix.QtProvider` with `qwix.QtRule(..., bwd_qtype="int8" | "fp8")`)**: Quantizes **both** forward and backward contractions (carrying forward the `google/aqt` `QTensor` lineage; pair backward quantization with **Stochastic Rounding**).
-  - **Edge / ODML QAT (`qwix.OdmlQatProvider`)**: Inserts fusion-aware **`FakeQuant`** operations specifically so `OdmlConversionProvider` + `ai_edge_jax` can export full-integer static-range **LiteRT** (`.tflite`) models.
+  - **XLA Quantized Training (`QT`, `qwix.QtProvider` with `qwix.QtRule(..., bwd_qtype="int8" | "fp8")`)**: Quantizes **both** forward and backward contractions (**replacing EOL `google/aqt` / `aqtp`** `DEPS-002`; pair backward quantization with **Stochastic Rounding**).
+  - **Edge / ODML QAT (`qwix.OdmlQatProvider`)**: Inserts fusion-aware **`FakeQuant`** operations so `OdmlConversionProvider` prepares static-range graphs for **LiteRT** (`.tflite`). *(Note: `ai_edge_jax` shown in Qwix's internal-origin ODML doc is **NOT published on PyPI** [HTTP 404]; in OSS, export via `jax2tf -> SavedModel -> TFLiteConverter` + `litert-quantizer` / `LiteRT-CLI`, or use `jax.export -> IREE` for pure-JAX edge binaries.)*
 
 ### 4.2 Production Patterns (PTQ, XLA QAT/QT, QLoRA, ODML LiteRT)
 
@@ -186,10 +205,11 @@ qt_model = qwix.quantize_model(nnx_model, qwix.QtProvider(qt_rules), sample_inpu
 lora_rules = [qwix.LoraRule(weight_qtype="nf4", rank=16, alpha=0.5)]
 qlora_model = qwix.apply_lora_to_model(nnx_model, qwix.LoraProvider(lora_rules), sample_input)
 
-# 4. Edge / ODML (FakeQuant QAT -> Static Conversion -> LiteRT 2.5+ export)
+# 4. Edge / ODML (FakeQuant QAT -> Static Conversion -> OSS LiteRT 2.5+ export)
 odml_rules = [qwix.QuantizationRule(weight_qtype="int8", act_qtype="int8")]
 odml_qat_model = qwix.quantize_model(nnx_model, qwix.OdmlQatProvider(odml_rules, strict=True), sample_input)
-# After training, convert with collected params + QuantStat and export via ai_edge_jax.convert(..., _litert_converter_flags={"_experimental_strict_qdq": True})
+# After training, apply OdmlConversionProvider(odml_rules, params, quant_stats), then in OSS convert via
+# jax2tf -> SavedModel -> TFLiteConverter / litert-quantizer (ai_edge_jax is internal-only and 404 on PyPI).
 ```
 
 ---

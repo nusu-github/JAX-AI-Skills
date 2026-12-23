@@ -71,12 +71,16 @@ RULE_RECOMMENDATIONS = {
         "flax>=0.12.12, optax>=0.2.9, orbax-checkpoint>=0.12.13, grain>=0.2.19)."
     ),
     "DEPS-002": (
-        "Package is deprecated/EOL in 2026. Replace pytype -> pyrefly (default), "
-        "pyright/basedpyright, or ty; jaxopt -> optax or optimistix; jetstream -> "
-        "vllm-jax, sglang-jax, or llm-d 1.1; trax/objax/elegy -> flax.nnx, equinox, "
-        "or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx; "
+        "Package is deprecated, retired, or unpublished on PyPI in 2026. Replace "
+        "pytype -> pyrefly (default), pyright/basedpyright, or ty; jaxopt -> optax or "
+        "optimistix; aqtp/aqt (EOL) -> qwix; jetstream -> vllm-jax, sglang-jax, or "
+        "llm-d 1.1; xpk (archived) -> GoogleCloudPlatform/cluster-toolkit; "
+        "torchprime (archived) -> TorchTPU (torch_tpu) / TorchTitan; trax/objax/elegy -> "
+        "flax.nnx, equinox, or keras 3; t5x/paxml/praxis -> MaxText + flax.nnx; "
         "tpu-raiden-jax/tpu-raiden-torch (retired unmanaged PyPI names) -> "
-        "tpu-sync-jax/tpu-sync-torch; ai-edge-torch -> litert-torch (or ai-edge-litert)."
+        "tpu-sync-jax/tpu-sync-torch; ai-edge-torch -> litert-torch (or ai-edge-litert); "
+        "ai-edge-quantizer -> litert-quantizer; ai-edge-jax (not on PyPI; internal target) "
+        "-> jax.export + IREE or jax2tf + TFLiteConverter / ai-edge-litert."
     ),
     "DEPS-003": (
         "dm-haiku / haiku is in maintenance mode. Use Flax NNX (flax.nnx) or "
@@ -126,10 +130,12 @@ RULE_RECOMMENDATIONS = {
         "Remove legacy partitioner flags; Shardy is the standard MLIR partitioner."
     ),
     "API-007": (
-        "jax2tf -> TF Serving is a legacy serving path (TensorFlow 2.21 entered "
+        "jax2tf -> TF Serving is a legacy server path (TensorFlow 2.21 entered "
         "maintenance mode in March 2026). Prefer XLA Serving Engine (XSE, "
         "openxla/xla-serving; xla-saved-model) + Orbax Serialization or Direct PJRT C API "
-        "for servers, and Qwix ODML + LiteRT (ML Drift) or StableHLO -> IREE for edge."
+        "for servers, and StableHLO -> IREE for pure-JAX edge; note that jax2tf -> "
+        "SavedModel -> TFLiteConverter remains the documented OSS bridge when targeting "
+        "LiteRT (ML Drift / mobile NPU .tflite), since ai_edge_jax is not on PyPI."
     ),
     "API-008": (
         "flax.linen is in maintenance mode. Prefer Flax NNX (flax.nnx) for new code "
@@ -197,6 +203,11 @@ RULE_RECOMMENDATIONS = {
         "High-dimensional jnp.dot(a, b) with a.ndim >= 2 and b.ndim > 2 is deprecated in "
         "JAX 0.12.2 (following NumPy 2.6). Use jnp.tensordot(a, b, axes=(-1, -2)) or "
         "jnp.matmul(a, b) instead."
+    ),
+    "API-023": (
+        "warp.jax_experimental was deprecated in NVIDIA Warp 1.14 and removed in Warp "
+        "1.18.0. Use top-level warp.jax_kernel(), warp.jax_callable(), warp.from_jax(), "
+        "and warp.to_jax() (backed by jax.ffi) instead."
     ),
     "IDIOM-001": (
         "Host sync, numpy.asarray/array conversion, or print() directly inside a "
@@ -275,6 +286,14 @@ RULE_RECOMMENDATIONS = {
     ),
 }
 
+ARCHIVED_RESEARCH_RECOMMENDATION = (
+    "Package is archived or unmaintained upstream (penzai -> standalone active treescope "
+    "for visualization and flax.nnx / equinox for models; jraph -> flax.nnx or equinox "
+    "GNN PyTrees; tree-math -> jax.tree, optax.tree, or equinox; neural-tangents -> "
+    "archived infinite-width research reference; jax-cfd -> unmaintained, see "
+    "JAX-Fluids, PhiFlow, or Exponax)."
+)
+
 EOL_PACKAGES = frozenset(
     {
         "jaxopt",
@@ -289,9 +308,18 @@ EOL_PACKAGES = frozenset(
         "tpu-raiden-jax",
         "tpu-raiden-torch",
         "ai-edge-torch",
+        "ai-edge-quantizer",
+        "ai-edge-jax",
+        "aqtp",
+        "aqt",
+        "xpk",
+        "torchprime",
     }
 )
 HAIKU_PACKAGES = frozenset({"dm-haiku", "haiku"})
+ARCHIVED_RESEARCH_PACKAGES = frozenset(
+    {"penzai", "jraph", "tree-math", "neural-tangents", "jax-cfd"}
+)
 DEPRECATED_TPU_TORCH_PACKAGES = frozenset({"torch-xla"})
 
 MODERN_DEPENDENCY_PACKAGES = {
@@ -324,9 +352,22 @@ MODERN_DEPENDENCY_PACKAGES = {
     "tpu-sync-jax": "tpu_sync",
     "tpu-sync-torch": "tpu_sync",
     "ai-edge-litert": "litert",
-    "ai-edge-jax": "litert",
+    "litert-quantizer": "litert",
+    "litert-converter": "litert",
+    "litert-cli": "litert",
+    "litert-torch": "litert",
     "iree-base-compiler": "iree",
     "iree-base-runtime": "iree",
+    "google-metrax": "metrax",
+    "metrax": "metrax",
+    "treescope": "treescope",
+    "jax-tpu-embedding": "jax_tpu_embedding",
+    "ml-goodput-measurement": "goodput",
+    "google-cloud-mldiagnostics": "mldiagnostics",
+    "transformer-engine": "transformer_engine",
+    "transformer-engine-jax": "transformer_engine",
+    "warp-lang": "warp",
+    "keras-hub": "keras_hub",
 }
 
 RECOMMENDED_VERSION_FLOORS: dict[str, tuple[int, ...]] = {
@@ -625,6 +666,18 @@ def check_dependency_spec(
                 line=line_no,
                 match=raw_spec.strip(),
                 recommendation=RULE_RECOMMENDATIONS["DEPS-003"],
+            )
+        )
+        return
+    if pkg in ARCHIVED_RESEARCH_PACKAGES:
+        findings.append(
+            Finding(
+                rule_id="DEPS-003",
+                severity="info",
+                file=rel_file,
+                line=line_no,
+                match=raw_spec.strip(),
+                recommendation=ARCHIVED_RESEARCH_RECOMMENDATION,
             )
         )
         return
@@ -1101,10 +1154,46 @@ def _check_canonical_symbol(
         modern_signals.add("jax.thread_guard")
     elif symbol == "hypothesis" or symbol.startswith("hypothesis."):
         modern_signals.add("hypothesis")
-    elif symbol in {"ai_edge_litert", "ai_edge_jax"} or symbol.startswith(
-        ("ai_edge_litert.", "ai_edge_jax.")
+    elif symbol in {
+        "ai_edge_litert",
+        "litert_quantizer",
+        "litert_converter",
+    } or symbol.startswith(
+        ("ai_edge_litert.", "litert_quantizer.", "litert_converter.")
     ):
         modern_signals.add("litert")
+    elif symbol == "metrax" or symbol.startswith("metrax."):
+        modern_signals.add("metrax")
+    elif symbol == "treescope" or symbol.startswith("treescope."):
+        modern_signals.add("treescope")
+    elif symbol == "jax_tpu_embedding" or symbol.startswith("jax_tpu_embedding."):
+        modern_signals.add("jax_tpu_embedding")
+    elif symbol == "ml_goodput_measurement" or symbol.startswith(
+        "ml_goodput_measurement."
+    ):
+        modern_signals.add("goodput")
+    elif symbol in {
+        "google_cloud_mldiagnostics",
+        "google.cloud.mldiagnostics",
+    } or symbol.startswith(
+        ("google_cloud_mldiagnostics.", "google.cloud.mldiagnostics.")
+    ):
+        modern_signals.add("mldiagnostics")
+    elif symbol == "transformer_engine.jax" or symbol.startswith(
+        "transformer_engine.jax."
+    ):
+        modern_signals.add("transformer_engine")
+    elif symbol in {
+        "warp.jax_kernel",
+        "warp.jax_callable",
+        "warp.from_jax",
+        "warp.to_jax",
+    } or symbol.startswith(
+        ("warp.jax_kernel.", "warp.jax_callable.", "warp.from_jax.", "warp.to_jax.")
+    ):
+        modern_signals.add("warp")
+    elif symbol == "keras_hub" or symbol.startswith("keras_hub."):
+        modern_signals.add("keras_hub")
     elif symbol in {"iree.compiler", "iree.runtime"} or symbol.startswith(
         ("iree.compiler.", "iree.runtime.")
     ):
@@ -1269,11 +1358,24 @@ def _check_canonical_symbol(
         findings.append(
             Finding(
                 rule_id="API-007",
-                severity="warning",
+                severity="info",
                 file=rel_file,
                 line=line_no,
                 match=raw_match,
                 recommendation=RULE_RECOMMENDATIONS["API-007"],
+            )
+        )
+    elif symbol == "warp.jax_experimental" or symbol.startswith(
+        "warp.jax_experimental."
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-023",
+                severity="error",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-023"],
             )
         )
     elif symbol == "flax.linen" or symbol.startswith("flax.linen."):
@@ -1402,6 +1504,17 @@ def _check_import_pkg_deprecations(
                 line=line_no,
                 match=raw_match,
                 recommendation=RULE_RECOMMENDATIONS["DEPS-003"],
+            )
+        )
+    elif norm in ARCHIVED_RESEARCH_PACKAGES:
+        findings.append(
+            Finding(
+                rule_id="DEPS-003",
+                severity="info",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=ARCHIVED_RESEARCH_RECOMMENDATION,
             )
         )
     elif norm in DEPRECATED_TPU_TORCH_PACKAGES:

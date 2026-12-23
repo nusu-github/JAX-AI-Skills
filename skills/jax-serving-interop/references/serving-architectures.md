@@ -15,7 +15,7 @@ Choose the serving runtime that matches workload control flow (autoregressive to
 | **High-Speed TPU KV Tiering & RL Weight Sync** | **`TPU Sync`** (`google/tpu-sync` `0.1.1+`, Apache-2.0) | `tpu-sync-jax` / `tpu-sync-torch` (`PJRT_RawBuffer`) | Lock-free native C++ DMA/DCN outside XLA (`v6e` / `TPU7x`); strict `jaxlib` ABI lock |
 | **Non-LLM / Unary Server (Recommenders, Diffusion, Vision)** | **XLA Serving Engine (`XSE`, `openxla/xla-serving`)** | **StableHLO** (`xla-saved-model`) + **TensorStore** weights | Python-free C++ PJRT binary, `ModelRunner`, C++ `Interpreter`, `--xprof_port=8888`, AOT |
 | **Standalone Native Binary (C++ / Rust / Go)** | **Direct PJRT C API (`pjrt_c_api.h`)** | **AOT `.pjrt`** or **StableHLO** (`PJRT_Client_Compile`) | Zero Python/serving framework; ms AOT deserialize or portable StableHLO |
-| **Mobile / Edge / NPU / Web** | **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)** | Full-integer `.tflite` flatbuffer | Static-range QAT, `ML Drift` cross-platform GPU engine, vendor NPU delegates |
+| **Mobile / Edge / NPU / Web** | **`jax2tf` -> TFLiteConverter + `litert-quantizer` / `LiteRT-CLI` -> LiteRT `2.5+` (`ML Drift`)** | Full-integer `.tflite` flatbuffer | `ML Drift` cross-platform GPU engine, vendor NPU delegates (`ai-edge-jax` is not on PyPI) |
 | **Vulkan / Metal / Embedded / RISC-V** | **`jax.export` (StableHLO) -> IREE (`iree-compile`)** | `.vmfb` + C `iree-runtime` | Tiny C VM/HAL runtime where XLA/PJRT plugins are not available |
 
 > **Retired Runtimes (Do NOT Use)**: **JetStream** was archived read-only on **February 1, 2026** (`vllm-jax` / `sglang-jax` / `llm-d 1.1` replace it). **`jax2tf -> TF Serving`** is deprecated in favor of **XSE (`xla-saved-model`)** or **Direct PJRT C API** (server) and **Qwix ODML + LiteRT** or **IREE** (edge). See [export-stablehlo-pythonless.md](export-stablehlo-pythonless.md) for deep `jax.export`, StableHLO, PJRT C API, `ML Drift`, and IREE workflows.
@@ -83,6 +83,10 @@ Entered **CNCF Sandbox in October 2026** and shipped **`llm-d 1.1` (`v1.1.0`) in
 - **Agent Substrate / ThunderAgent & Multi-Tier KV Offload**: Coordinates multi-turn agentic KV persistence across vLLM `OffloadingConnector` / Mooncake, SGLang `HiCache`, and **`TPU Sync`** (Host DRAM, SSD, Managed Lustre), while **`llm-d-async-processor`** executes priority-gated offline/batch inference in cluster slack capacity.
 - **Cooperative Time-Slicing for RL**: Interleaves async inference into RL rollout and weight-update idle bubbles across TPUs/GPUs without impacting training convergence; pair with **GKE Agent Sandbox (GA)** + RL orchestration SDK and **OpenRL (CNCF Sandbox)** for agentic RL loops.
 
+### 2.6 Open-Model Capability & Serving Throughput Evaluation: `gBench` (`google-deepmind/gbench`, `0.7.1+`)
+
+Use **`gBench`** (`pip install "gbench>=0.7.1"`) to benchmark any OpenAI-compatible `/v1` server (`vLLM-JAX`, `SGLang-JAX`, `vLLM-TorchTPU`, or Cloud Run endpoints via `--remote-endpoint`) across serving latency/throughput and three capability tiers (143 academic evals, 49 Golden Set smoke tests, and agentic quality suites) before promoting new model or quantizer builds.
+
 ---
 
 ## 3. Non-LLM / Unary & Python-Free Production Serving: XSE (`xla-saved-model`)
@@ -131,36 +135,32 @@ xsm.save(
 
 ## 4. Edge, Desktop & On-Device Deployment: `LiteRT 2.5+` (`ML Drift`) vs. `IREE`
 
-Choose between **LiteRT** and **IREE** based on hardware delegates vs. StableHLO graph generality:
-- **Qwix ODML + `ai_edge_jax` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)**: Best when targeting **Android/iOS/Web (`LiteRT.js`)** with static-range INT4/INT8 operator fusion, **`ML Drift`** mobile/browser GPUs (`google-ai-edge/ml-drift`: OpenGL ES, OpenCL, Metal, WebGPU), smartphone vendor NPUs (Qualcomm, MediaTek, Google Tensor, Core ML), and **Google AI Edge Portal** device-farm benchmarking. *Watchout*: `.tflite` FlatBuffer lowering can reject FFT/STFT, intricate `lax.scan`/`while_loop`, or SciML ops. *(Note: PyPI `ai-edge-torch` is deprecated/renamed to `litert-torch`; JAX edge paths use `ai-edge-litert` / `ai_edge_jax`.)*
-- **`jax.export` (StableHLO) -> IREE (`iree-compile` + `iree-runtime`)**: Best when `.tflite` lowering fails on rich StableHLO control-flow/FFT/SciML graphs, when shipping lightweight **Vulkan / Metal / AMD ROCm / CPU** single-file binaries without CUDA or 100MB+ PJRT plugins, or when static-linking (`.a` / `emitc`) into bare-metal, RTOS, or RISC-V targets (*tradeoff*: no turnkey smartphone vendor-NPU delegates or Cloud TPU support).
+Choose between **IREE** and **LiteRT** based on StableHLO graph generality vs. mobile NPU delegates:
+- **`jax.export` (StableHLO) -> IREE (`iree-compile` + `iree-runtime`)**: **OSS first choice for pure-JAX edge & cross-vendor desktop binaries.** Best when `.tflite` lowering fails on rich StableHLO control-flow/FFT/SciML graphs, when shipping sub-10MB **Vulkan / Metal / AMD ROCm / CPU** single-file binaries without CUDA or 100MB+ PJRT plugins, or when static-linking (`.a` / `emitc`) into bare-metal, RTOS, or RISC-V targets (*tradeoff*: no turnkey smartphone vendor-NPU delegates or Cloud TPU support).
+- **`jax2tf` -> SavedModel -> TFLiteConverter + `litert-quantizer` (`0.13+`) / `LiteRT-CLI` -> LiteRT `2.5+` / LiteRT-LM (`ML Drift`)**: Best when targeting **Android/iOS/Web (`LiteRT.js`)** with **`ML Drift`** mobile/browser GPUs (`google-ai-edge/ml-drift`: OpenGL ES, OpenCL, Metal, WebGPU), smartphone vendor NPUs (Qualcomm, MediaTek, Google Tensor, Core ML), and **Google AI Edge Portal** device-farm benchmarking.
+  - **Critical PyPI Reality (`DEPS-002`, `API-007`)**: **`ai-edge-jax` (`import ai_edge_jax`) is NOT published on PyPI (HTTP 404)** — it is an internal Google Copybara target referenced in Qwix's ODML docs. In public OSS, the documented JAX -> `.tflite` conversion bridge (`https://ai.google.dev/edge/litert/models/convert_jax`) remains **`jax2tf.convert` -> SavedModel -> `tf.lite.TFLiteConverter`** (or `litert-torch`'s internal `litert_torch.backend.jax_bridge`), followed by **`litert-quantizer`** (`0.13+`, replacing archived `ai-edge-quantizer`) and **`LiteRT-CLI`** (`litert verify`) numerical parity checks. *(Deprecated `ai-edge-torch` was renamed to `litert-torch`.)*
 
 ```python
-import ai_edge_jax
-import qwix
-from flax import nnx
+import jax
+import jax.numpy as jnp
+from jax.experimental import jax2tf
+import numpy as np
+import tensorflow as tf
 
-# 1. Train with fusion-aware ODML FakeQuant (strict=True catches unsupported ops early)
-odml_rules = [qwix.QuantizationRule(weight_qtype="int8", act_qtype="int8")]
-qat_model = qwix.quantize_model(nnx_model, qwix.OdmlQatProvider(odml_rules, strict=True), sample_in)
-# ... run training loop to collect QuantStat activation ranges ...
-
-# 2. Convert QAT state into static-range ODML conversion graph
-params = nnx.to_pure_dict(nnx.state(qat_model, nnx.Param))
-quant_stats = nnx.to_pure_dict(nnx.state(qat_model, qwix.QuantStat))
-conv_model = qwix.quantize_model(
-    nnx_model, qwix.OdmlConversionProvider(odml_rules, params, quant_stats), sample_in
+# 1. OSS JAX -> SavedModel -> LiteRT (.tflite) conversion bridge (API-007 INFO: valid for LiteRT edge, never TF Serving)
+tf_fn = tf.function(jax2tf.convert(jitted_apply_fn, with_gradient=False), autograph=False)
+concrete_fn = tf_fn.get_concrete_function(
+    tf.TensorSpec(shape=(1, 224, 224, 3), dtype=tf.float32)
 )
+converter = tf.lite.TFLiteConverter.from_concrete_functions([concrete_fn])
+converter.optimizations = [tf.lite.Optimize.DEFAULT]
+tflite_bytes = converter.convert()
+with open("/tmp/model_litert.tflite", "wb") as f:
+  f.write(tflite_bytes)
 
-# 3. Export full-integer LiteRT model via ai_edge_jax
-graphdef, state = nnx.split(conv_model)
-litert_model = ai_edge_jax.convert(
-    lambda p, *args: nnx.merge(graphdef, p)(*args),
-    state,
-    (sample_in,),
-    _litert_converter_flags={"_experimental_strict_qdq": True},
-)
-litert_model.export("/tmp/model_int8.tflite")
+# 2. Save JAX golden reference I/O and verify .tflite parity via LiteRT-CLI (`pip install litert-cli`):
+np.savez("/tmp/golden_io.npz", input_0=sample_np, output_0=np.asarray(jitted_apply_fn(sample_np)))
+# CLI: litert verify /tmp/model_litert.tflite --golden /tmp/golden_io.npz
 ```
 
 ---
@@ -171,5 +171,5 @@ litert_model.export("/tmp/model_int8.tflite")
 | :--- | :--- | :--- |
 | **JetStream** | **Archived** (Feb 1, 2026, read-only) | Export weights to Safetensors or Orbax v1 -> launch on **`vllm-jax`** (`tpu-inference`) or **`sglang-jax`**, fronted by **`llm-d 1.1`** + **`TPU Sync`** for multi-host E/P/D routing and KV tiering. |
 | **Plain K8s Service / ad-hoc TPU KV transfer** | Suboptimal TTFT & utilization | Replace round-robin routing with **`llm-d 1.1`** (`GKE Inference Gateway`, `prefix-cache-aware-admitter`, `DisaggregatedSet`, RL time-slicing) and **`TPU Sync`** (`tpu-sync-jax`). |
-| **`jax2tf` -> TF Serving** | **Legacy detour** | Export StableHLO + TensorStore via **`xla-saved-model`** / `jax.export` -> deploy on **XLA Serving Engine (`XSE`)** or **Direct PJRT C API** (server), or **Qwix ODML + LiteRT `2.5+` (`ML Drift`)** / **IREE** (edge). |
+| **`jax2tf` -> TF Serving** | **Legacy server detour** (`API-007` `INFO`) | Export StableHLO + TensorStore via **`xla-saved-model`** / `jax.export` -> deploy on **XLA Serving Engine (`XSE`)** or **Direct PJRT C API** (server), or **IREE** / **`jax2tf` -> LiteRT `2.5+` (`ML Drift`)** (edge). |
 | **Custom FastAPI + Python `jax.jit` server** | Prototype-only | Fine for internal demos; move to **vLLM-JAX / SGLang-JAX** (LLMs), **XSE** (unary server), or **Direct PJRT C API** (embedded native binary) for GIL-free batching and low tail latency. |
