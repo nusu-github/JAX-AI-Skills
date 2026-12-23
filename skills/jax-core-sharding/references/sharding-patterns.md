@@ -37,7 +37,7 @@ def rebind_abstract_mesh(x):
 
 ### `with jax.set_mesh(mesh):`, `PartitionSpec` (`jax.P`), and Autodiff `unreduced` Duality
 
-- **Context manager (`with jax.set_mesh(mesh):`)**: Using `with mesh:` directly is **deprecated** since JAX `0.10.1`; always write `with jax.set_mesh(mesh):` (or call `jax.set_mesh(mesh)` globally).
+- **Context manager (`with jax.set_mesh(mesh):`) & Single-Device Sharding (`make_single_device_sharding`)**: Using `with mesh:` directly is **deprecated** since JAX `0.10.1` (`API-017`); always write `with jax.set_mesh(mesh):` (including around validation/evaluation steps on `AxisType.Explicit` models!). Likewise, `jax.sharding.SingleDeviceSharding` is **deprecated** in JAX `0.12.1+` (`API-024`); use `jax.sharding.make_single_device_sharding(device)` to construct single-device shardings and `jax.sharding.is_single_device_sharding(sharding)` for runtime checks.
 - **`PartitionSpec` (`jax.P`) equality**: Since JAX `0.10.0`, `PartitionSpec` objects no longer compare equal to raw Python `tuple`s (`jax.P("data", None) != ("data", None)`). Always compare against `jax.P(...)`. Trailing `None` axes can be omitted, and tuple entries shard one tensor axis across multiple mesh axes (`jax.P(("data", "fsdp"), "model")`).
 - **Explicit Sharding x Autodiff Duality (`unreduced` / `reduced`)**: In Explicit mode, cotangent shardings follow deterministically from primal shardings. When a forward primal (such as model weights) is **replicated** across `"data"`, its backward gradient is initially **`unreduced`** (a cross-device delayed sum without an immediate collective), letting you control exactly where `ReduceScatter` or `AllReduce` occurs via `jax.reshard`:
 
@@ -82,6 +82,19 @@ def compiler_chosen_block(a, b):
 
 # Caller supplies Explicit out_sharding at the boundary:
 out = compiler_chosen_block(x, w, out_sharding=jax.P("data", None))
+```
+
+When a **Flax NNX** module under `AxisType.Explicit` uses a data-sharded scalar reduction (e.g., `max_d = jnp.max(depth)`) as a dynamic `lax.fori_loop` (`while_loop`) upper bound, split the module into `(graphdef, state)` so `@auto_axes` traces pure array PyTrees without stripping `ShardingConfig`:
+
+```python
+gdef, state = nnx.split(nnx_block)
+
+@jax.jit
+def run_dynamic_bound(state, x, depth):
+  @auto_axes
+  def _auto_body(st, x_in, d_in):
+    return nnx.merge(gdef, st)(x_in, d_in)
+  return _auto_body(state, x, depth, out_sharding=jax.P("data", None))
 ```
 
 In full **Auto Sharding** mode (`axis_types=(AxisType.Auto, ...)`):

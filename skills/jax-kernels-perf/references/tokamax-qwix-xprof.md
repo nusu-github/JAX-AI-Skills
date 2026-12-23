@@ -190,6 +190,8 @@ import qwix
 from flax import nnx
 
 # 1. Post-Training Quantization (PTQ) on Flax NNX without OOMing host/device
+# Always pass `*model_inputs` (`sample_input`) for Flax NNX so Qwix intercepts contractions with fused
+# quantized dot_general (never hand-roll QuantizedLinear classes that materialize `w_q.astype(dt) * scale` before einsum!):
 rules = [qwix.QuantizationRule(module_path=".*", weight_qtype="int8", act_qtype="int8")]
 ptq_model = qwix.quantize_model(nnx_model, qwix.PtqProvider(rules), sample_input)
 

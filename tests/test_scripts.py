@@ -235,9 +235,9 @@ class TestScriptMetadata(unittest.TestCase):
             ".cursor/rules/jax-advisor.mdc",
             "AGENTS.md",
             "GEMINI.md",
-            "DEPS-001..006",
-            "API-001..023",
-            "IDIOM-001..012",
+            "DEPS-001..007",
+            "API-001..024",
+            "IDIOM-001..013",
         ):
             self.assertIn(expected, templates_text)
 
@@ -1996,6 +1996,140 @@ class TestAuditJaxProject(unittest.TestCase):
                 "litert",
             ):
                 self.assertIn(expected_sig, data_mod["modern_signals"])
+
+    def test_v190_irodori_field_trial_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. PyPI flax==0.12.12 paired with jax==0.12.1 emits 0 DEPS-005 / DEPS-007 findings,
+            #    ignores Rust target/ & .pytest_cache/, and extracts jax.ffi from .cu + make_single_device_sharding
+            clean_repo = Path(tmp) / "flax_01212_lock"
+            (clean_repo / "native").mkdir(parents=True)
+            (clean_repo / "target" / "debug" / "build").mkdir(parents=True)
+            (clean_repo / ".pytest_cache").mkdir(parents=True)
+            (clean_repo / "tests").mkdir(parents=True)
+            (clean_repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "irodori-like"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax[cuda13]==0.12.1",\n'
+                '  "jaxlib==0.12.1",\n'
+                '  "flax==0.12.12",\n'
+                '  "optax>=0.2.9",\n'
+                '  "orbax-checkpoint>=0.12.13",\n'
+                '  "grain>=0.2.19",\n'
+                '  "qwix>=0.1.10",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (clean_repo / "target" / "debug" / "build" / "gen.py").write_text(
+                "import jaxopt\n",
+                encoding="utf-8",
+            )
+            (clean_repo / ".pytest_cache" / "stale.py").write_text(
+                "import pytype\n",
+                encoding="utf-8",
+            )
+            (clean_repo / "native" / "kernels.cu").write_text(
+                '#include "xla/ffi/api/ffi.h"\n'
+                "XLA_FFI_DEFINE_HANDLER_SYMBOL(MyOp, Impl, ffi::Ffi::Bind());\n",
+                encoding="utf-8",
+            )
+            (clean_repo / "placement.py").write_text(
+                "import jax\n"
+                "from jax.sharding import is_single_device_sharding, make_single_device_sharding\n\n"
+                "def put_dev0(x):\n"
+                "    sh = make_single_device_sharding(jax.devices()[0])\n"
+                "    assert is_single_device_sharding(sh)\n"
+                "    return jax.device_put(x, sh)\n",
+                encoding="utf-8",
+            )
+            (clean_repo / "tests" / "test_clean.py").write_text(
+                "import pytest\n\n"
+                "def test_properly_skipped(tmp_path):\n"
+                "    def _helper(v):\n"
+                "        if v < 0:\n"
+                "            return\n"
+                "    _helper(-1)\n"
+                "    if not (tmp_path / 'weights.safetensors').is_file():\n"
+                "        pytest.skip('weights not cached')\n",
+                encoding="utf-8",
+            )
+            res_clean = run_cli(AUDIT_SCRIPT, str(clean_repo), "--json")
+            self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
+            data_clean = json.loads(res_clean.stdout)
+            self.assertEqual(data_clean["findings"], [], data_clean["findings"])
+            self.assertIn("jax.ffi", data_clean["modern_signals"])
+            self.assertIn("make_single_device_sharding", data_clean["modern_signals"])
+
+            # 2. DEPS-007 (flax==0.12.12 + jax>=0.12.2), API-024 (SingleDeviceSharding),
+            #    IDIOM-006 (jax.device_get in loop), and IDIOM-013 (silent test returns + ephemeral brain path)
+            bad_repo = Path(tmp) / "field_trial_issues"
+            (bad_repo / "tests").mkdir(parents=True)
+            (bad_repo / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "broken-combo"\n'
+                'version = "0.1.0"\n'
+                "dependencies = [\n"
+                '  "jax>=0.12.2",\n'
+                '  "flax==0.12.12",\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (bad_repo / "eval_loop.py").write_text(
+                "import jax\n"
+                "from jax.sharding import SingleDeviceSharding\n\n"
+                "@jax.jit\n"
+                "def eval_step(x):\n"
+                "    return {'loss': x * 2.0}\n\n"
+                "def run_eval(batches):\n"
+                "    _ = SingleDeviceSharding(jax.devices()[0])\n"
+                "    total = 0.0\n"
+                "    for b in batches:\n"
+                "        m = eval_step(b)\n"
+                "        host_m = jax.device_get(m)\n"
+                "        total += float(host_m['loss'])\n"
+                "    return total\n",
+                encoding="utf-8",
+            )
+            (bad_repo / "tests" / "test_mirage.py").write_text(
+                "from pathlib import Path\n\n"
+                "UPSTREAM = Path('/home/dev/.gemini/antigravity/brain/1234/scratch/Irodori-TTS')\n\n"
+                "def test_pytorch_parity():\n"
+                "    if not UPSTREAM.is_dir():\n"
+                "        return\n"
+                "    try:\n"
+                "        import torch  # noqa: F401\n"
+                "    except ImportError:\n"
+                "        return\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            res_bad = run_cli(AUDIT_SCRIPT, str(bad_repo), "--json")
+            self.assertEqual(res_bad.returncode, 0, res_bad.stderr)
+            data_bad = json.loads(res_bad.stdout)
+            findings = data_bad["findings"]
+
+            deps_007 = [f for f in findings if f["rule_id"] == "DEPS-007"]
+            self.assertEqual(len(deps_007), 1, deps_007)
+            self.assertEqual(deps_007[0]["severity"], "warning")
+            self.assertIn("_registry", deps_007[0]["recommendation"])
+
+            api_024 = [f for f in findings if f["rule_id"] == "API-024"]
+            self.assertEqual(len(api_024), 2, api_024)
+            self.assertTrue(all(f["severity"] == "info" for f in api_024))
+            self.assertIn("make_single_device_sharding", api_024[0]["recommendation"])
+
+            idiom_006 = [f for f in findings if f["rule_id"] == "IDIOM-006"]
+            self.assertEqual(len(idiom_006), 1, idiom_006)
+            self.assertIn("jax.device_get", idiom_006[0]["match"])
+
+            idiom_013 = [f for f in findings if f["rule_id"] == "IDIOM-013"]
+            self.assertEqual(len(idiom_013), 3, idiom_013)
+            self.assertTrue(all(f["severity"] == "warning" for f in idiom_013))
+            matches_013 = " | ".join(f["match"] for f in idiom_013)
+            self.assertIn("hardcoded ephemeral agent path", matches_013)
+            self.assertIn("if not UPSTREAM.is_dir(): return", matches_013)
+            self.assertIn("except ImportError: return", matches_013)
 
 
 def _make_mock_http_response(

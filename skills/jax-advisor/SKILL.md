@@ -64,11 +64,11 @@ Full definitions and runnable patterns live in [references/jax-engineering-princ
 
 ## 5. Critical Packaging Guardrail
 
-**Do NOT `pip install jax-ai-stack`.** That PyPI metapackage is frozen at `2025.10.28` (`jax==0.8.0`, `flax==0.12.0`). Pin individual packages for **JAX 0.12.2+** (Python `3.12–3.14`) and **Orbax v1 (`0.12.13+`)**:
+**Do NOT `pip install jax-ai-stack`.** That PyPI metapackage is frozen at `2025.10.28` (`jax==0.8.0`). Pin individual packages for **JAX 0.12.2+** (Python `3.12–3.14`) and **Orbax v1 (`0.12.13+`)** — **exception (`DEPS-007`)**: PyPI `flax==0.12.12` crashes with `ImportError` (`_registry`) under `jax>=0.12.2`, so pair `flax==0.12.12` with `jax==0.12.1` + `jaxlib==0.12.1` until `flax>=0.12.13` (or `google/flax` Git `main`):
 
 ```bash
 pip install "jax>=0.12.2" "ml-dtypes>=0.7.0" "flax>=0.12.12" "optax>=0.2.9" "orbax-checkpoint>=0.12.13" "grain>=0.2.19"
-# Optional: "qwix>=0.1.10" "google-tunix>=0.1.8" "pyrefly>=1.5" "ruff>=0.17" "jaxtyping>=0.3.11" "beartype>=0.23"
+# With PyPI flax==0.12.12 pin "jax==0.12.1" "jaxlib==0.12.1"; optional: "qwix>=0.1.10" "google-tunix>=0.1.8" "pyrefly>=1.5" "ruff>=0.17" "jaxtyping>=0.3.11" "beartype>=0.23"
 # Declare `scipy` explicitly if importing `scipy` or `jax.experimental.sparse.linalg`; xla-saved-model==0.0.13 [test] pins jax<0.12.2.
 ```
 
@@ -84,7 +84,7 @@ Flag these immediately and route legacy code through [Migration Map](references/
 - **`jax2tf` -> TF Serving**: Legacy detour -> **XLA Serving Engine (`XSE` / `xla-saved-model`) + Orbax Serialization** or **Direct PJRT C API** (server); **Qwix ODML + LiteRT (`ML Drift`)** or **IREE** (edge).
 - **GSPMD & removed flags (`jax_use_shardy_partitioner`, `jax_use_simplified_jaxpr_constants`, `jax_accurate_default_erfc`)**: Retired / removed -> **Shardy** is standard; use `jax_embedded_constants_max_bytes=-1` to embed constants.
 - **Removed `pallas.triton` / `jaxlib.triton` & `jax.experimental.host_callback`**: Removed in JAX 0.12.x -> **`jax.pallas.mosaic_gpu`** (or `jax_triton`) and `jax.debug.callback` / `jax.experimental.io_callback`.
-- **Legacy `jax.pmap`, `device_put_sharded`/`device_put_replicated`/`PmapSharding`, `with mesh:`, `psend`/`precv`, & `jax.experimental.{pallas,shard_map,export,thunky}`**: Use `jax.jit` + `NamedSharding`, `with jax.set_mesh(mesh):`, and top-level `jax.pallas`, `jax.shard_map`, `jax.export`, `jax.executor`.
+- **Legacy `jax.pmap`, `device_put_sharded`/`replicated`/`PmapSharding`, `SingleDeviceSharding`, `with mesh:`, `psend`/`precv`, & `jax.experimental.{pallas,shard_map,export,thunky}`**: Use `jax.jit` + `NamedSharding` / `make_single_device_sharding`, `with jax.set_mesh(mesh):`, and top-level `jax.pallas`, `jax.shard_map`, `jax.export`, `jax.executor`.
 - **`jax.random.PRNGKey`, `register_custom_call_target`, `warp.jax_experimental`, `qr(mode="full")`, high-dim `jnp.dot`, `aqtp`, `xpk`, `tpu-raiden-*`, `ai-edge-torch`, `ai-edge-quantizer`, `ai-edge-jax`**: Use `jax.random.key`, `jax.ffi`/`wp.jax_kernel`/CuTe DSL, `mode="reduced"`, `tensordot`/`matmul`, `qwix`, Cluster Toolkit, `tpu-sync-jax`, `litert-torch`, `litert-quantizer`, IREE/`jax2tf`.
 
 ## 7. Objective JAX vs PyTorch Adoption Rubric
@@ -92,8 +92,8 @@ Flag these immediately and route legacy code through [Migration Map](references/
 Cloud TPUs no longer force PyTorch rewrites after **`TorchTPU` OSS (`google-pytorch/torch_tpu`)**:
 
 - **Native JAX**: Best when TPU vertical integration (**`v5e`/`v5p`/`v6e`**, **TPU7x Ironwood** `TP=2`, **`8t`/`8i`/`8i Max`/`8tx`**), **Cloud Pathways GA** elasticity (N-1 snapshots, colocated sidecars, 3-layer Goodput) + **Orbax v1 (`0.12.13+`)** + **Grain**, or compiler-first SciML (**Equinox**, **Diffrax**, **Optimistix**, **NumPyro**, **MJX**) drive TCO and reliability.
-- **`torchax` (staged port)**: Quick TPU bring-up via **`torchax` + Pallas Attention**, profiling with **XProf** to rewrite only bottlenecks to pure JAX (or loading `.safetensors` into **MaxText / Bonsai / EasyDeL / Keras 3**).
-- **`TorchTPU` OSS (100% PyTorch on TPUs, replacing `torch_xla`) & watchouts**: Stay pure PyTorch (`pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu`, `torch.device("tpu")`, `device_map="tpu"`, `TorchTitan` + SimpleFSDP, `TorchRec`, `vLLM-TorchTPU`, `SGLang-TorchTPU`, `VeRL`, `Ray`, `tpu-agent-suite`). **Watchouts**: `transformers` v5 delivers PyTorch-first weights, and dynamic control flow or CUDA-only C++ ops iterate faster in PyTorch unless bridged via `TorchTPU` or `torchax`.
+- **`torchax` (staged port)**: Quick TPU bring-up via **`torchax` + Pallas Attention**, profiling with **XProf** to rewrite only bottlenecks to JAX (or loading `.safetensors` into **MaxText / Bonsai / EasyDeL / Keras 3**).
+- **`TorchTPU` OSS (100% PyTorch on TPUs, replacing `torch_xla`)**: Stay pure PyTorch (`pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu`, `torch.device("tpu")`, `device_map="tpu"`, `TorchTitan`, `TorchRec`, `vLLM-TorchTPU`, `SGLang-TorchTPU`, `VeRL`, `Ray`, `tpu-agent-suite`) when `transformers` v5 PyTorch weights or dynamic control flow/C++ ops dominate.
 
 ## 8. Live Documentation & Anti-Staleness Protocol
 

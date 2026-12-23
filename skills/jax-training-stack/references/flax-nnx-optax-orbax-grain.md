@@ -6,18 +6,19 @@ Deep implementation guide for the late-2026 core JAX training stack (JAX `0.12.2
 
 ## 1. Packaging: Explicit Pinning Over `jax-ai-stack`
 
-The `jax-ai-stack` metapackage on PyPI is frozen at **`2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`). Always declare explicit version floors instead (`jax[cuda13]` is the recommended default extra for NVIDIA Ampere+ GPUs; `jax>=0.12.2` requires `ml_dtypes>=0.7.0` and fixes TPU `eigh` (>256 rows) silent wrong eigenvalues/hangs; `scipy` is no longer a required JAX runtime dependency — `jax.scipy` runs without it, while direct `import scipy` or `jax.experimental.sparse.linalg` must still declare `scipy` explicitly):
+The `jax-ai-stack` metapackage on PyPI is frozen at **`2025.10.28`** (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`). Always declare explicit version floors instead (`jax[cuda13]` is the recommended default extra for NVIDIA GPUs; `jax>=0.12.2` requires `ml_dtypes>=0.7.0` and fixes TPU `eigh` (>256 rows) silent wrong eigenvalues/hangs; **PyPI `flax==0.12.12` note [`DEPS-007`]**: PyPI `flax==0.12.12` imports removed `jax._src.tree_util._registry` and crashes on `from flax import nnx` under `jax>=0.12.2`, so pair locked PyPI `flax==0.12.12` with `jax==0.12.1` + `jaxlib==0.12.1` until `flax>=0.12.13` or install `google/flax` Git `main`; `scipy` is optional in `0.12.2+` — declare `scipy` explicitly if importing `scipy` or `jax.experimental.sparse.linalg`):
 
 ```toml
-# pyproject.toml (Python >=3.12; CUDA 13.x Ampere+ GPU or Cloud TPU extras)
+# pyproject.toml (Python >=3.12; CUDA 13.x GPU or Cloud TPU extras)
 [project]
 requires-python = ">=3.12"
 dependencies = [
-  "jax[cuda13]>=0.12.2",       # or jax[tpu]>=0.12.2; requires ml_dtypes>=0.7.0
+  "jax[cuda13]>=0.12.2",       # or jax[tpu]>=0.12.2 (pin ==0.12.1 if locked to PyPI flax==0.12.12)
   "flax>=0.12.12",
   "optax>=0.2.9",
   "orbax-checkpoint>=0.12.13",
   "grain>=0.2.19",
+  # "google-metrax>=0.2.4",    # standardized JIT & Explicit-Sharding evaluation metrics
   # "scipy>=1.14",             # only needed if importing scipy or jax.experimental.sparse.linalg
 ]
 ```
@@ -116,6 +117,8 @@ def eval_step(model: nnx.Module, metrics: EvalMetrics, x: jax.Array, y: jax.Arra
   metrics.loss.update(values=loss)
 
 # Read host scalars only at epoch/eval boundaries (J-ASYNC-HOTPATH):
+# - Always hoist @nnx.jit / @jax.jit eval_step to module scope (never nest inside evaluate(), IDIOM-005).
+# - Under AxisType.Explicit, wrap the validation loop in `with jax.set_mesh(mesh):` and pad/mask trailing remainder batches so shapes stay static and divisible by mesh.shape["data"].
 # final_acc = float(metrics.acc.compute()); metrics.acc.reset()
 ```
 
@@ -157,7 +160,7 @@ def step(model, opt_state, tx, x, y):
 
 ## 4. Optax (`0.2.9`): Chains, Muon, Shampoo & L-BFGS
 
-Optax (`0.2.9`) absorbed L-BFGS, projections, and optimization primitives from retired **JAXopt**.
+Optax (`0.2.9`) absorbed L-BFGS, projections, and optimization primitives from retired **JAXopt**. When tests enable `jax.numpy_dtype_promotion("strict")`, wrap `tx.update(...)` / `optimizer.update(...)` inside `with jax.numpy_dtype_promotion("standard"):` because `optax.scale_by_adam` (`bias_correction`) evaluates `decay ** count` (`float ** int32`). If your config exposes an `optimizer` selector (e.g., `"muon"` vs `"adamw"`), wire `"muon"` directly to `optax.contrib.muon` and raise `ValueError` on unknown names rather than silently falling back to `optax.adamw`.
 
 - **Composable chains (`optax.chain`)**: Combine `optax.clip_by_global_norm(1.0)`, schedules (`optax.warmup_cosine_decay_schedule`), and optimizers; wrap with `optax.MultiSteps(tx, every_k_schedule=4)` for gradient accumulation.
 - **Subnormal `eps` trace-time check (`0.2.9`)**: Scale transforms (`adam`, `adamw`, `rmsprop`, `adagrad`, etc.) raise an explicit trace-time error if a concrete `eps` underflows into a subnormal value for the optimizer state dtype (for example, `eps=1e-8` with `mu_dtype=jnp.float16`). Keep second moments in `float32`/`bfloat16` or set `eps >= 1e-7` for `float16` states.

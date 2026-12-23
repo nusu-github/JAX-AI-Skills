@@ -48,9 +48,10 @@ pyrefly check
 JAX_NUM_CPU_DEVICES=8 pytest --jaxtyping-packages=my_pkg,beartype.beartype
 ```
 
-**CI Dependency & Type-Checker Notes (`0.12.2+`):**
-- **Pyrefly is non-SemVer**: Pin `pyrefly` explicitly in CI (or run `pyrefly suppress` on upgrades). Experimental `@static_jaxtyping` lives in `pyrefly-shape-extensions` (`from shape_extensions import static_jaxtyping`, never `from jaxtyping import static_jaxtyping`).
-- **Packaging (`DEPS-005` / `DEPS-006`)**: `jax>=0.12.2` requires `ml_dtypes>=0.7.0` (`INFO` if below floor) and drops `scipy` as a mandatory runtime dependency — if your code or tests import `scipy` or `jax.experimental.sparse.linalg`, declare `scipy` explicitly (`DEPS-006`, `WARNING`), whereas `jax.scipy` runs without `scipy`.
+**CI Dependency, Optax `strict` Guard & Type-Checker Notes (`0.12.2+`):**
+- **Pyrefly is non-SemVer & `nnx.State` Beartype Warning**: Pin `pyrefly` explicitly in CI (or run `pyrefly suppress` on upgrades). Experimental `@static_jaxtyping` lives in `pyrefly-shape-extensions` (`from shape_extensions import static_jaxtyping`, never `from jaxtyping import static_jaxtyping`). When running `pytest --jaxtyping-packages=my_pkg,beartype.beartype` on Flax NNX functions typed with `nnx.State`, add `"ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning"` to `[tool.pytest.ini_options] filterwarnings` (`nnx.State` internally references `typing.Hashable`).
+- **`jax.numpy_dtype_promotion("strict")` + `optax` (`0.2.9`)**: `optax.scale_by_adam` (`bias_correction`) computes `decay ** count` (`float ** int32`), raising `TypePromotionError` under `"strict"`; wrap `tx.update(...)` / `optimizer.update(...)` in `with jax.numpy_dtype_promotion("standard"):` while keeping model forward/backward under `"strict"`.
+- **Packaging (`DEPS-005` / `DEPS-006` / `DEPS-007`)**: `jax>=0.12.2` requires `ml_dtypes>=0.7.0` and drops `scipy` as a mandatory runtime dependency (`DEPS-006` if `scipy` or `jax.experimental.sparse.linalg` is imported undeclared). Note PyPI `flax==0.12.12` raises `ImportError` (`_registry`) under `jax>=0.12.2` (`DEPS-007`); pair locked PyPI `flax==0.12.12` with `jax==0.12.1` + `jaxlib==0.12.1` until `flax>=0.12.13` (or `google/flax` Git `main`).
 
 ### 1.2 Testing Multiple Device Counts via Subprocess Isolation
 
@@ -301,9 +302,9 @@ def test_orbax_v1_and_grain_resharded_resume_parity(tmp_path: Path):
 
 ---
 
-## 7. Five AI & CI Test-Authoring Mirages to Avoid (Field-Trial Checklist)
+## 7. Six AI & CI Test-Authoring Mirages to Avoid (Field-Trial Checklist)
 
-Code reviews across real-world JAX + native PJRT/Edge repositories repeatedly uncover five "green-CI mirage" test patterns that pass unconditionally even when production code is broken:
+Code reviews across real-world JAX + native PJRT/Edge repositories repeatedly uncover six "green-CI mirage" test patterns that pass unconditionally even when production code is broken:
 
 1. **Dead-Input / Zero-Arg CLI `"Usage:"` Subprocess Mirages (`must` blocker)**:
    - **Trap**: Constructing an adversarial or golden artifact in `pytest` (e.g., a malformed `.safetensors` / StableHLO header with an oversized length or a golden batch) and then invoking a native binary with **zero arguments**, asserting `"Usage:" in res.stderr` (`returncode == 1`) because full inference requires an accelerator PJRT plugin. The target parser never executes a single line.
@@ -318,5 +319,8 @@ Code reviews across real-world JAX + native PJRT/Edge repositories repeatedly un
    - **Trap**: Writing Grain iterator state to a separate JSON sidecar file outside `Orbax v1` (or mixing `ds.batch(...).to_iter_dataset()` with `ds.to_iter_dataset().batch(...)` across worker/thread modes, or keeping legacy Orbax v0 checkpointers `API-019`), testing same-mesh save/load smoke checks only, and skipping `check_grads` on `@jax.custom_vjp`, PDE/SciML integrators, spatial interpolation, or custom loss ops.
    - **Fix**: Standardize on `MapDataset.to_iter_dataset().batch(...)` (`IDIOM-011`), save model state and `grain.DatasetIterator` atomically via `ckptr.save_checkpointables_async(step, {"state": state, "data": data_iter})`, verify 2+2-step resharded (`mesh_a -> mesh_b`) resume parity using `jax.ShapeDtypeStruct` abstract targets, and run `with jax.enable_x64(True): check_grads(...)`.
 5. **Untested Python-Free Native Host Helpers (`J-FFI-BOUNDARY`)**:
-   - **Trap**: Re-implementing pre/post-processing (e.g., positional IDs, sampling/Top-K filtering, media normalization, or `.safetensors` loaders) inside C++/Rust/Go/Edge runners without direct unit parity tests against Python JAX/NumPy references.
-   - **Fix**: Keep host helpers in a PJRT-plugin-free core module and run direct Python-vs-native numerical parity + malformed-header tests alongside 3-way `jax.jit` <-> `jax.export` <-> native runtime parity.
+   - **Trap**: Re-implementing pre/post-processing (e.g., positional IDs, sampling/Top-K filtering, audio resampling/loudness normalization, or `.safetensors` loaders) inside C++/Rust/Go/Edge runners without direct unit parity tests against Python JAX/NumPy/SciPy references (or testing audio resampling only at `input_sr == target_sr`, bypassing the resampler).
+   - **Fix**: Keep host helpers in a PJRT-plugin-free core module and run direct Python-vs-native numerical parity (including cross-rate resampling) + bounded header/file-read tests alongside 3-way `jax.jit` <-> `jax.export` <-> native runtime parity.
+6. **Silent Early `return` Pass-Mirages, Unguarded Optional Imports & Ephemeral Agent Scratch Paths (`IDIOM-013`, `WARNING` / `must` blocker)**:
+   - **Trap**: Hardcoding ephemeral agent session paths (e.g., `/home/.../.gemini/antigravity/brain/.../scratch/upstream_repo`) in parity tests, writing `if not path.is_dir(): return` or `except ImportError: return` inside `test_*` functions (which reports false green **`PASSED`** instead of **`SKIPPED`** when weights or `torch` are absent), or placing top-level `import torch` in optional parity tests that crashes `pytest` collection on `[dev]`-only installs.
+   - **Fix**: Resolve external reference directories strictly via environment variables or fixtures, replace every conditional early `return` in `test_*` with `pytest.skip("reason")` or `torch = pytest.importorskip("torch")`, and verify CLI `[project.scripts]` entrypoints directly rather than only `python -m`.

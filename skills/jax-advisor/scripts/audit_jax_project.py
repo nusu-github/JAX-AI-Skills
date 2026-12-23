@@ -35,8 +35,12 @@ IGNORED_DIRS = frozenset(
         "__pycache__",
         "build",
         "dist",
+        "target",
         ".mypy_cache",
+        ".pytest_cache",
         ".ruff_cache",
+        ".tox",
+        ".nox",
         "site-packages",
     }
 )
@@ -49,7 +53,7 @@ NATIVE_MANIFEST_NAMES = frozenset(
     {"cmakelists.txt", "go.mod", "build.bazel", "build"}
 )
 NATIVE_SOURCE_EXTENSIONS = frozenset(
-    {".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".rs", ".go"}
+    {".cpp", ".cc", ".cxx", ".c", ".cu", ".cuh", ".h", ".hpp", ".hh", ".rs", ".go"}
 )
 PYTEST_CONFIG_NAMES = frozenset({"pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"})
 
@@ -94,14 +98,21 @@ RULE_RECOMMENDATIONS = {
     "DEPS-005": (
         "Explicit version constraint is below the recommended late-2026 JAX AI Stack "
         "floor. Upgrade minimum version pins where compatible (jax>=0.12.2 fixing TPU "
-        "eigh >256 rows silent wrong eigenvalues/hangs, jaxlib>=0.12.2, flax>=0.12.12, "
-        "optax>=0.2.9, orbax-checkpoint>=0.12.13, grain>=0.2.19, qwix>=0.1.10, "
-        "beartype>=0.23, ai-edge-litert>=2.5.0, ml-dtypes>=0.7.0)."
+        "eigh >256 rows silent wrong eigenvalues/hangs [or jax==0.12.1 when paired "
+        "with PyPI flax==0.12.12], jaxlib>=0.12.2 [or 0.12.1 w/ PyPI flax==0.12.12], "
+        "flax>=0.12.12, optax>=0.2.9, orbax-checkpoint>=0.12.13, grain>=0.2.19, "
+        "qwix>=0.1.10, beartype>=0.23, ai-edge-litert>=2.5.0, ml-dtypes>=0.7.0)."
     ),
     "DEPS-006": (
         "scipy is no longer a required runtime dependency of jax/jaxlib in JAX 0.12.2+. "
         "Code importing scipy or jax.experimental.sparse.linalg must declare scipy "
         "explicitly in project dependencies."
+    ),
+    "DEPS-007": (
+        "PyPI flax==0.12.12 imports removed private symbol jax._src.tree_util._registry "
+        "and crashes with ImportError on `from flax import nnx` under jax>=0.12.2. Pair "
+        "PyPI flax==0.12.12 with jax==0.12.1 and jaxlib==0.12.1, or install flax>=0.12.13 "
+        "(or google/flax Git main) when using jax>=0.12.2."
     ),
     "API-001": (
         "Hugging Face transformers v5 (Dec 2025) removed all Flax* classes. "
@@ -209,6 +220,11 @@ RULE_RECOMMENDATIONS = {
         "1.18.0. Use top-level warp.jax_kernel(), warp.jax_callable(), warp.from_jax(), "
         "and warp.to_jax() (backed by jax.ffi) instead."
     ),
+    "API-024": (
+        "jax.sharding.SingleDeviceSharding is deprecated in JAX 0.12.1+. Use "
+        "jax.sharding.make_single_device_sharding(device) to construct single-device "
+        "shardings and jax.sharding.is_single_device_sharding(sharding) for runtime checks."
+    ),
     "IDIOM-001": (
         "Host sync, numpy.asarray/array conversion, or print() directly inside a "
         "@jit-decorated function stalls async device dispatch, breaks tracing, or executes "
@@ -283,6 +299,14 @@ RULE_RECOMMENDATIONS = {
         "(J-STRONG-TYPES). Never enable Ruff `FA` (`flake8-future-annotations`, which "
         "injects `from __future__ import annotations`), and include `\"F722\"` in "
         "`[tool.ruff.lint] ignore` (e.g., `ignore = [\"F722\", \"E731\", \"E741\"]`)."
+    ),
+    "IDIOM-013": (
+        "Test mirage or ephemeral session path detected (J-INVARIANT-TESTS, "
+        "J-NO-META-DOCS). Do not use bare early `return` inside `test_*` functions when "
+        "optional dependencies, checkpoints, or hardware are absent (which reports false "
+        "green `PASSED` instead of `SKIPPED` — use `pytest.skip(...)` or "
+        "`pytest.importorskip(...)`), and never hardcode ephemeral agent scratch paths "
+        "(e.g., `.gemini/antigravity/brain/`, `.claude/`, `.codex/`)."
     ),
 }
 
@@ -413,6 +437,16 @@ class Finding:
     line: int
     match: str
     recommendation: str
+
+
+@dataclass
+class _ManifestDepTracker:
+    """Tracks cross-package JAX/Flax version compatibility across manifests."""
+
+    deferred_jax_specs: list[tuple[str, str, str, int]] = field(default_factory=list)
+    allows_flax_01212: bool = False
+    flax_capped_01212_anchors: list[tuple[str, int, str]] = field(default_factory=list)
+    jax_requires_0122_anchors: list[tuple[str, int, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -612,6 +646,111 @@ def _has_jax_cap_below_0122(raw_spec: str) -> bool:
     return False
 
 
+def _parse_version_clauses(raw_spec: str) -> tuple[bool, list[tuple[str, list[int], bool]]]:
+    """Return (is_url_or_vcs, [(op, nums, wildcard), ...]) from a PEP 508 spec."""
+    cleaned = raw_spec.split("#", 1)[0].strip()
+    if not cleaned or cleaned.startswith(("-", "--")):
+        return False, []
+    without_marker = cleaned.split(";", 1)[0].strip()
+    if " @ " in without_marker or "://" in without_marker:
+        return True, []
+    rest = re.sub(
+        r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?\s*",
+        "",
+        without_marker,
+        count=1,
+    ).strip("() ")
+    if not rest:
+        return False, []
+    clauses: list[tuple[str, list[int], bool]] = []
+    for clause in rest.split(","):
+        token = clause.strip()
+        m = re.match(r"^(~=|==|>=|<=|<|>|!=)\s*v?(\d+(?:\.\d+)*(?:\.\*)?)", token)
+        if not m:
+            continue
+        op, ver_str = m.group(1), m.group(2)
+        wildcard = ver_str.endswith(".*")
+        nums = [int(seg) for seg in ver_str.split(".") if seg.isdigit()]
+        if nums:
+            clauses.append((op, nums, wildcard))
+    return False, clauses
+
+
+def _flax_spec_allows_01212(raw_spec: str) -> bool:
+    """Return True if a flax dependency spec permits PyPI flax 0.12.12 (non-VCS)."""
+    is_url, clauses = _parse_version_clauses(raw_spec)
+    if is_url:
+        return False
+    target = (0, 12, 12)
+    for op, nums, wildcard in clauses:
+        width = max(len(nums), len(target))
+        t_pad = _pad_version_tuple(list(target), width, fill=0)
+        v_low = _pad_version_tuple(nums, width, fill=0)
+        v_high = _pad_version_tuple(nums, width, fill=(999999 if wildcard else 0))
+        if op == ">=" and v_low > t_pad:
+            return False
+        if op == ">" and v_high >= t_pad:
+            return False
+        if op == "==" and not (v_low <= t_pad <= v_high):
+            return False
+        if op == "~=":
+            if v_low > t_pad:
+                return False
+            prefix = nums[:-1] if len(nums) >= 2 else nums
+            u_width = max(len(prefix), len(target))
+            if _pad_version_tuple(prefix, u_width, fill=999999) < _pad_version_tuple(
+                list(target), u_width, fill=0
+            ):
+                return False
+        if op == "<=" and v_high < t_pad:
+            return False
+        if op == "<" and v_low <= t_pad:
+            return False
+        if op == "!=" and (v_low <= t_pad <= v_high):
+            return False
+    return True
+
+
+def _flax_spec_caps_at_01212(raw_spec: str) -> bool:
+    """Return True if a flax dependency spec hard-pins or caps flax at <= 0.12.12."""
+    is_url, clauses = _parse_version_clauses(raw_spec)
+    if is_url or not clauses:
+        return False
+    if not _flax_spec_allows_01212(raw_spec):
+        return False
+    next_ver = (0, 12, 13)
+    for op, nums, wildcard in clauses:
+        width = max(len(nums), len(next_ver))
+        n_pad = _pad_version_tuple(list(next_ver), width, fill=0)
+        v_low = _pad_version_tuple(nums, width, fill=0)
+        v_high = _pad_version_tuple(nums, width, fill=(999999 if wildcard else 0))
+        if op in {"==", "<="} and v_high < n_pad:
+            return True
+        if op == "<" and v_low <= n_pad:
+            return True
+    return False
+
+
+def _jax_spec_requires_0122_or_higher(raw_spec: str) -> bool:
+    """Return True if a jax/jaxlib spec explicitly requires >= 0.12.2."""
+    is_url, clauses = _parse_version_clauses(raw_spec)
+    if is_url or not clauses or _has_jax_cap_below_0122(raw_spec):
+        return False
+    target = (0, 12, 2)
+    prev = (0, 12, 1)
+    for op, nums, wildcard in clauses:
+        width = max(len(nums), len(target))
+        t_pad = _pad_version_tuple(list(target), width, fill=0)
+        p_pad = _pad_version_tuple(list(prev), width, fill=0)
+        v_low = _pad_version_tuple(nums, width, fill=0)
+        v_high = _pad_version_tuple(nums, width, fill=(999999 if wildcard else 0))
+        if op in {">=", "==", "~="} and v_low >= t_pad:
+            return True
+        if op == ">" and v_high >= p_pad:
+            return True
+    return False
+
+
 def check_dependency_spec(
     raw_spec: str,
     rel_file: str,
@@ -619,6 +758,7 @@ def check_dependency_spec(
     findings: list[Finding],
     modern_signals: set[str],
     typing_tracker: _ProjectTypingTracker | None = None,
+    dep_tracker: _ManifestDepTracker | None = None,
 ) -> None:
     """Evaluate a single dependency string against DEPS-* rules."""
     pkg = extract_pkg_name(raw_spec)
@@ -699,6 +839,22 @@ def check_dependency_spec(
         if sig:
             modern_signals.add(sig)
 
+    if dep_tracker is not None:
+        if pkg == "flax":
+            if _flax_spec_allows_01212(raw_spec):
+                dep_tracker.allows_flax_01212 = True
+            if _flax_spec_caps_at_01212(raw_spec):
+                dep_tracker.flax_capped_01212_anchors.append(
+                    (rel_file, line_no, raw_spec.strip())
+                )
+        elif pkg in {"jax", "jaxlib"}:
+            if _jax_spec_requires_0122_or_higher(raw_spec):
+                dep_tracker.jax_requires_0122_anchors.append(
+                    (rel_file, line_no, raw_spec.strip())
+                )
+            dep_tracker.deferred_jax_specs.append((pkg, raw_spec, rel_file, line_no))
+            return
+
     floor = RECOMMENDED_VERSION_FLOORS.get(pkg)
     if floor is not None and _is_version_spec_below_floor(raw_spec, floor):
         floor_str = ".".join(str(x) for x in floor[:2] if floor == (0, 23, 0)) if floor == (0, 23, 0) else ".".join(str(x) for x in floor)
@@ -720,6 +876,7 @@ def audit_requirements_txt(
     findings: list[Finding],
     modern_signals: set[str],
     typing_tracker: _ProjectTypingTracker | None = None,
+    dep_tracker: _ManifestDepTracker | None = None,
 ) -> None:
     """Audit a requirements*.txt file."""
     try:
@@ -731,7 +888,13 @@ def audit_requirements_txt(
         if not stripped or stripped.startswith("#"):
             continue
         check_dependency_spec(
-            stripped, rel_file, line_no, findings, modern_signals, typing_tracker
+            stripped,
+            rel_file,
+            line_no,
+            findings,
+            modern_signals,
+            typing_tracker,
+            dep_tracker,
         )
 
 
@@ -775,6 +938,7 @@ def audit_pyproject_toml(
     findings: list[Finding],
     modern_signals: set[str],
     typing_tracker: _ProjectTypingTracker | None = None,
+    dep_tracker: _ManifestDepTracker | None = None,
 ) -> None:
     """Audit pyproject.toml using tomllib with safe fallback."""
     try:
@@ -797,7 +961,13 @@ def audit_pyproject_toml(
     if not isinstance(data, dict):
         for line_no, spec in _extract_pyproject_deps_fallback(text):
             check_dependency_spec(
-                spec, rel_file, line_no, findings, modern_signals, typing_tracker
+                spec,
+                rel_file,
+                line_no,
+                findings,
+                modern_signals,
+                typing_tracker,
+                dep_tracker,
             )
         return
 
@@ -913,7 +1083,13 @@ def audit_pyproject_toml(
             continue
         line_no = find_line_for_package(lines, package_variants(pkg))
         check_dependency_spec(
-            spec, rel_file, line_no, findings, modern_signals, typing_tracker
+            spec,
+            rel_file,
+            line_no,
+            findings,
+            modern_signals,
+            typing_tracker,
+            dep_tracker,
         )
 
 
@@ -923,6 +1099,7 @@ def audit_setup_cfg(
     findings: list[Finding],
     modern_signals: set[str],
     typing_tracker: _ProjectTypingTracker | None = None,
+    dep_tracker: _ManifestDepTracker | None = None,
 ) -> None:
     """Audit setup.cfg dependency fields."""
     try:
@@ -951,7 +1128,13 @@ def audit_setup_cfg(
             continue
         line_no = find_line_for_package(lines, package_variants(pkg))
         check_dependency_spec(
-            spec, rel_file, line_no, findings, modern_signals, typing_tracker
+            spec,
+            rel_file,
+            line_no,
+            findings,
+            modern_signals,
+            typing_tracker,
+            dep_tracker,
         )
 
 
@@ -961,6 +1144,7 @@ def audit_setup_py(
     findings: list[Finding],
     modern_signals: set[str],
     typing_tracker: _ProjectTypingTracker | None = None,
+    dep_tracker: _ManifestDepTracker | None = None,
 ) -> None:
     """Audit setup.py via AST for install_requires/extras_require/setup_requires."""
     try:
@@ -993,6 +1177,7 @@ def audit_setup_py(
                             findings,
                             modern_signals,
                             typing_tracker,
+                            dep_tracker,
                         )
 
 
@@ -1104,6 +1289,16 @@ def _check_canonical_symbol(
         "jax.sharding.NamedSharding."
     ):
         modern_signals.add("NamedSharding")
+    elif symbol in {
+        "jax.sharding.make_single_device_sharding",
+        "jax.sharding.is_single_device_sharding",
+    } or symbol.startswith(
+        (
+            "jax.sharding.make_single_device_sharding.",
+            "jax.sharding.is_single_device_sharding.",
+        )
+    ):
+        modern_signals.add("make_single_device_sharding")
     elif symbol in {"jax.make_mesh", "jax.sharding.make_mesh"} or symbol.startswith(
         ("jax.make_mesh.", "jax.sharding.make_mesh.")
     ):
@@ -1376,6 +1571,25 @@ def _check_canonical_symbol(
                 line=line_no,
                 match=raw_match,
                 recommendation=RULE_RECOMMENDATIONS["API-023"],
+            )
+        )
+    elif symbol in {
+        "jax.sharding.SingleDeviceSharding",
+        "jax.SingleDeviceSharding",
+    } or symbol.startswith(
+        (
+            "jax.sharding.SingleDeviceSharding.",
+            "jax.SingleDeviceSharding.",
+        )
+    ):
+        findings.append(
+            Finding(
+                rule_id="API-024",
+                severity="info",
+                file=rel_file,
+                line=line_no,
+                match=raw_match,
+                recommendation=RULE_RECOMMENDATIONS["API-024"],
             )
         )
     elif symbol == "flax.linen" or symbol.startswith("flax.linen."):
@@ -2190,7 +2404,7 @@ def _check_loop_host_syncs(
             return "scalar"
         resolved = _resolve_attr_chain(call_node.func, aliases)
         if (
-            resolved in {"numpy.asarray", "numpy.array"}
+            resolved in {"numpy.asarray", "numpy.array", "jax.device_get"}
             and bool(call_node.args)
             and _expr_uses_jit_output(call_node.args[0], jit_vars)
         ):
@@ -2328,6 +2542,9 @@ def _scan_native_runtime_signals_text(text: str, modern_signals: set[str]) -> No
         r"(?:\bpjrt_c_api(?:\.h)?\b|xla/pjrt/c[:/]|\bPJRT_INCLUDE_DIR\b|"
         r"\bGetPjRtApi\b|\bPJRT_Client_Create\b|\bgopjrt\b|\bpjrt-rs\b|\bpjrt_rs\b)"
     )
+    ffi_re = re.compile(
+        r"(?:xla/ffi/api/ffi\.h|\bXLA_FFI_DEFINE_HANDLER(?:_SYMBOL)?\b)"
+    )
     iree_re = re.compile(
         r"(?:\biree-compile\b|\biree-runtime\b|\biree_vm\b|iree/runtime[:/])"
     )
@@ -2349,6 +2566,8 @@ def _scan_native_runtime_signals_text(text: str, modern_signals: set[str]) -> No
             continue
         if pjrt_re.search(stripped):
             modern_signals.add("pjrt_c_api")
+        if ffi_re.search(stripped):
+            modern_signals.add("jax.ffi")
         if iree_re.search(stripped):
             modern_signals.add("iree")
         if litert_re.search(stripped):
@@ -3015,6 +3234,173 @@ def audit_python_file(
     )
     _check_grain_batch_order(tree, aliases, rel_file, findings)
     _check_jax_0122_api_deprecations(tree, aliases, rel_file, findings)
+    _check_test_mirages_and_ephemeral_paths(
+        tree, doc_ids, is_test_file, rel_file, findings
+    )
+
+
+_EPHEMERAL_AGENT_PATH_RE = re.compile(
+    r"(?:[/\\]\.gemini[/\\]antigravity[/\\]brain[/\\]|"
+    r"[/\\]\.claude[/\\](?:projects|todos|teams)[/\\]|"
+    r"[/\\]\.codex[/\\]sessions[/\\])"
+)
+
+
+def _block_has_skip_or_assert_or_raise(stmts: list[ast.stmt]) -> bool:
+    """Return True if stmts raise, assert, or call a skip/fail helper."""
+    for stmt in stmts:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, (ast.Assert, ast.Raise)):
+                return True
+            if isinstance(sub, ast.Call):
+                fn = sub.func
+                if isinstance(fn, ast.Attribute) and fn.attr in {
+                    "skip",
+                    "skipTest",
+                    "importorskip",
+                    "fail",
+                    "xfail",
+                }:
+                    return True
+                if isinstance(fn, ast.Name) and fn.id in {
+                    "skip",
+                    "skipTest",
+                    "importorskip",
+                    "fail",
+                    "xfail",
+                }:
+                    return True
+    return False
+
+
+def _scan_test_body_for_silent_returns(
+    stmts: list[ast.stmt],
+    fn_name: str,
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Flag bare early `return` inside top-level `if` or `except` guards of `test_*`."""
+    for stmt in stmts:
+        if isinstance(
+            stmt,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.For,
+                ast.AsyncFor,
+                ast.While,
+            ),
+        ):
+            continue
+        if isinstance(stmt, ast.If):
+            if (
+                stmt.body
+                and isinstance(stmt.body[-1], ast.Return)
+                and stmt.body[-1].value is None
+                and not _block_has_skip_or_assert_or_raise(stmt.body)
+            ):
+                ret_node = stmt.body[-1]
+                cond_src = (
+                    ast.unparse(stmt.test) if hasattr(ast, "unparse") else "..."
+                )
+                if len(cond_src) > 72:
+                    cond_src = cond_src[:69] + "..."
+                findings.append(
+                    Finding(
+                        rule_id="IDIOM-013",
+                        severity="warning",
+                        file=rel_file,
+                        line=ret_node.lineno,
+                        match=f"silent `return` in {fn_name} (`if {cond_src}: return`)",
+                        recommendation=RULE_RECOMMENDATIONS["IDIOM-013"],
+                    )
+                )
+            else:
+                _scan_test_body_for_silent_returns(
+                    stmt.body, fn_name, rel_file, findings
+                )
+            _scan_test_body_for_silent_returns(
+                stmt.orelse, fn_name, rel_file, findings
+            )
+        elif isinstance(stmt, ast.Try):
+            _scan_test_body_for_silent_returns(
+                stmt.body, fn_name, rel_file, findings
+            )
+            for handler in stmt.handlers:
+                if (
+                    handler.body
+                    and isinstance(handler.body[-1], ast.Return)
+                    and handler.body[-1].value is None
+                    and not _block_has_skip_or_assert_or_raise(handler.body)
+                ):
+                    ret_node = handler.body[-1]
+                    exc_src = (
+                        ast.unparse(handler.type)
+                        if (handler.type is not None and hasattr(ast, "unparse"))
+                        else "Exception"
+                    )
+                    findings.append(
+                        Finding(
+                            rule_id="IDIOM-013",
+                            severity="warning",
+                            file=rel_file,
+                            line=ret_node.lineno,
+                            match=f"silent `return` in {fn_name} (`except {exc_src}: return`)",
+                            recommendation=RULE_RECOMMENDATIONS["IDIOM-013"],
+                        )
+                    )
+            _scan_test_body_for_silent_returns(
+                stmt.orelse, fn_name, rel_file, findings
+            )
+            _scan_test_body_for_silent_returns(
+                stmt.finalbody, fn_name, rel_file, findings
+            )
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            _scan_test_body_for_silent_returns(
+                stmt.body, fn_name, rel_file, findings
+            )
+
+
+def _check_test_mirages_and_ephemeral_paths(
+    tree: ast.AST,
+    doc_ids: set[int],
+    is_test_file: bool,
+    rel_file: str,
+    findings: list[Finding],
+) -> None:
+    """Check IDIOM-013: hardcoded ephemeral agent scratch paths & silent test returns."""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in doc_ids
+            and _EPHEMERAL_AGENT_PATH_RE.search(node.value)
+        ):
+            snippet = node.value.strip()
+            if len(snippet) > 96:
+                snippet = snippet[:93] + "..."
+            findings.append(
+                Finding(
+                    rule_id="IDIOM-013",
+                    severity="warning",
+                    file=rel_file,
+                    line=node.lineno,
+                    match=f"hardcoded ephemeral agent path: {snippet!r}",
+                    recommendation=RULE_RECOMMENDATIONS["IDIOM-013"],
+                )
+            )
+
+    if not is_test_file:
+        return
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.name.startswith("test_")
+        ):
+            _scan_test_body_for_silent_returns(
+                node.body, node.name, rel_file, findings
+            )
 
 
 def _check_grain_batch_order(
@@ -3524,6 +3910,7 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
     base_dir = target.parent if target.is_file() else target
     repo_jit_funcs = _collect_repo_jit_function_names(files)
     typing_tracker = _ProjectTypingTracker() if target.is_dir() else None
+    dep_tracker = _ManifestDepTracker()
 
     for fpath in files:
         try:
@@ -3535,19 +3922,19 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
 
         if name == "pyproject.toml":
             audit_pyproject_toml(
-                fpath, rel_file, findings, modern_signals, typing_tracker
+                fpath, rel_file, findings, modern_signals, typing_tracker, dep_tracker
             )
         elif _is_requirements_file(fpath):
             audit_requirements_txt(
-                fpath, rel_file, findings, modern_signals, typing_tracker
+                fpath, rel_file, findings, modern_signals, typing_tracker, dep_tracker
             )
         elif name == "setup.cfg":
             audit_setup_cfg(
-                fpath, rel_file, findings, modern_signals, typing_tracker
+                fpath, rel_file, findings, modern_signals, typing_tracker, dep_tracker
             )
         elif name == "setup.py":
             audit_setup_py(
-                fpath, rel_file, findings, modern_signals, typing_tracker
+                fpath, rel_file, findings, modern_signals, typing_tracker, dep_tracker
             )
         elif name in NATIVE_MANIFEST_NAMES or suffix in NATIVE_SOURCE_EXTENSIONS:
             audit_native_runtime_manifest(fpath, modern_signals)
@@ -3565,6 +3952,35 @@ def audit_target(target: Path) -> tuple[int, list[Finding], list[str]]:
         if suffix in CONFIG_EXTENSIONS:
             audit_config_flags(
                 fpath, rel_file, findings, modern_signals, typing_tracker
+            )
+
+    jax_floor = (0, 12, 1) if dep_tracker.flax_capped_01212_anchors else (0, 12, 2)
+    jax_floor_str = ".".join(str(x) for x in jax_floor)
+    for _pkg, raw_spec, rel_f, line_n in dep_tracker.deferred_jax_specs:
+        if _is_version_spec_below_floor(raw_spec, jax_floor):
+            findings.append(
+                Finding(
+                    rule_id="DEPS-005",
+                    severity="info",
+                    file=rel_f,
+                    line=line_n,
+                    match=f"{raw_spec.strip()} (recommended >={jax_floor_str})",
+                    recommendation=RULE_RECOMMENDATIONS["DEPS-005"],
+                )
+            )
+
+    if dep_tracker.flax_capped_01212_anchors and dep_tracker.jax_requires_0122_anchors:
+        jax_match_example = dep_tracker.jax_requires_0122_anchors[0][2]
+        for fl_file, fl_line, fl_spec in dep_tracker.flax_capped_01212_anchors:
+            findings.append(
+                Finding(
+                    rule_id="DEPS-007",
+                    severity="warning",
+                    file=fl_file,
+                    line=fl_line,
+                    match=f"{fl_spec} paired with {jax_match_example}",
+                    recommendation=RULE_RECOMMENDATIONS["DEPS-007"],
+                )
             )
 
     if typing_tracker is not None:

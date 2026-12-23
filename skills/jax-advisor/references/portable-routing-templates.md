@@ -15,7 +15,7 @@ For any JAX, Flax, Optax, Orbax, Grain, Pallas, Shardy, TPU/GPU kernel, or deplo
 1. Read `.agents/skills/jax-advisor/SKILL.md` and `.agents/skills/jax-advisor/references/jax-engineering-principles.md` (`J-*` rules).
 2. Audit the repository first with:
    `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/audit_jax_project.py . --json`
-   (checks `DEPS-001..006`, `API-001..023`, `IDIOM-001..012`, and modern signals).
+   (checks `DEPS-001..007`, `API-001..024`, `IDIOM-001..013`, and modern signals).
 3. Load only the needed spoke skill under `.agents/skills/`:
    - `jax-core-sharding` (Shardy, `shard_map`, VJP `saveable_args`, `Ref`, `Pyrefly`/`jaxtyping`)
    - `jax-training-stack` (Flax NNX, Equinox, Optax, Orbax v1, Grain, Pathways GA, MaxText, Tunix)
@@ -41,7 +41,7 @@ alwaysApply: false
 
 For JAX ecosystem tasks:
 1. Read `.agents/skills/jax-advisor/SKILL.md` and `.agents/skills/jax-advisor/references/jax-engineering-principles.md` (`must` vs `should`).
-2. Run `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/audit_jax_project.py . --json` (`DEPS-001..006`, `API-001..023`, `IDIOM-001..012`) before proposing refactors.
+2. Run `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/audit_jax_project.py . --json` (`DEPS-001..007`, `API-001..024`, `IDIOM-001..013`) before proposing refactors.
 3. Delegate deep work to `.agents/skills/<spoke>/SKILL.md`: `jax-core-sharding`, `jax-training-stack`, `jax-kernels-perf`, `jax-serving-interop`, or `jax-testing-debugging`.
 4. Verify live docs/versions with `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/fetch_jax_docs.py --list`.
 ```
@@ -55,7 +55,7 @@ For JAX ecosystem tasks:
 
 When working on JAX codebases, dependency manifests, or TPU/GPU/edge deployment:
 1. Read `.agents/skills/jax-advisor/SKILL.md` and `.agents/skills/jax-advisor/references/jax-engineering-principles.md`.
-2. Run `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/audit_jax_project.py . --json` to flag `DEPS-001..006`, `API-001..023`, and `IDIOM-001..012` before editing.
+2. Run `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/audit_jax_project.py . --json` to flag `DEPS-001..007`, `API-001..024`, and `IDIOM-001..013` before editing.
 3. Open only the relevant spoke skill under `.agents/skills/`: `jax-core-sharding`, `jax-training-stack`, `jax-kernels-perf`, `jax-serving-interop`, or `jax-testing-debugging`.
 4. Check fast-moving upstream docs and PyPI floors with `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/fetch_jax_docs.py --list`.
 ```
@@ -69,7 +69,7 @@ When working on JAX codebases, dependency manifests, or TPU/GPU/edge deployment:
 
 For JAX 0.12.2+ architecture, modeling, kernel, serving, or testing tasks:
 1. Read `.agents/skills/jax-advisor/SKILL.md` and `.agents/skills/jax-advisor/references/jax-engineering-principles.md` (`J-*` principles).
-2. Run `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/audit_jax_project.py . --json` (`DEPS-001..006`, `API-001..023`, `IDIOM-001..012`) before drafting changes.
+2. Run `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/audit_jax_project.py . --json` (`DEPS-001..007`, `API-001..024`, `IDIOM-001..013`) before drafting changes.
 3. Load the relevant spoke skill under `.agents/skills/`: `jax-core-sharding`, `jax-training-stack`, `jax-kernels-perf`, `jax-serving-interop`, or `jax-testing-debugging`.
 4. Verify recent APIs, TPU SKUs, and PyPI floors via `PYTHONDONTWRITEBYTECODE=1 python3 .agents/skills/jax-advisor/scripts/fetch_jax_docs.py --list`.
 ```

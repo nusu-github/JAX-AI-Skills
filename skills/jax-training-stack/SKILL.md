@@ -14,15 +14,16 @@ Use this skill to design and implement model authoring, optimization, checkpoint
 ## 1. Critical Packaging Guardrail
 
 - **Do NOT install `jax-ai-stack` metapackage** for new projects: PyPI `jax-ai-stack` is frozen at `2025.10.28` (`jax==0.8.0`, `flax==0.12.0`, `optax==0.2.6`, `grain==0.2.13`, `orbax-checkpoint==0.11.26`).
-- **Always pin individual packages explicitly** in `pyproject.toml` or `requirements.txt` to target **JAX `0.12.2+`** and **Orbax v1 (`0.12.13+`)**:
+- **Always pin individual packages explicitly** in `pyproject.toml` or `requirements.txt` to target **JAX `0.12.2+`** and **Orbax v1 (`0.12.13+`)** (**PyPI `flax==0.12.12` compatibility note, `DEPS-007`**: PyPI `flax==0.12.12` imports `jax._src.tree_util._registry`, which was removed in `jax 0.12.2` and raises `ImportError` on `from flax import nnx`; pair locked PyPI `flax==0.12.12` with `jax==0.12.1` + `jaxlib==0.12.1`, or install `flax>=0.12.13` / `google/flax` Git `main` when using `jax>=0.12.2`):
 
 ```toml
 dependencies = [
-  "jax>=0.12.2",             # fixes TPU eigh (>256 rows); requires ml_dtypes>=0.7.0
+  "jax>=0.12.2",             # fixes TPU eigh (>256 rows), requires ml_dtypes>=0.7.0; pin jax==0.12.1 if locked to PyPI flax==0.12.12
   "flax>=0.12.12",
   "optax>=0.2.9",
   "orbax-checkpoint>=0.12.13",
   "grain>=0.2.19",
+  # "google-metrax>=0.2.4",  # standardized JIT/sharding-safe evaluation metrics (metrax.nnx)
   # "scipy>=1.14",           # optional in 0.12.2; declare explicitly if importing scipy or jax.experimental.sparse.linalg
 ]
 ```
@@ -87,7 +88,7 @@ ds_iter = iter(grain.MapDataset.range(1000).seed(0).shuffle().to_iter_dataset().
 ckptr = ocp.training.Checkpointer("/tmp/run_ckpts")
 ```
 
-- **Pure Step & Async Hot Loop (`J-SANS-IO-STEP`, `J-ASYNC-HOTPATH`)**: Keep `train_step` strictly pure and separate from Grain iteration, Orbax I/O, and logging so CPU unit tests run fast (`jax.config.update("jax_num_cpu_devices", 8)` or `JAX_NUM_CPU_DEVICES=8`). Avoid per-step `.item()`/`float()`/`print()` syncs both inside `@jit` and unconditionally in the outer Python training loop; host-read scalars only every `log_interval_steps`.
+- **Pure Step, Validation Hygiene & Async Hot Loop (`J-SANS-IO-STEP`, `J-ASYNC-HOTPATH`)**: Keep `train_step` and `eval_step` hoisted at module scope (`IDIOM-005` — never nest `@jax.jit` inside `evaluate()`), wrap sharded validation loops in `with jax.set_mesh(mesh):` under `AxisType.Explicit` (padding or masking trailing validation batches rather than `drop_remainder=False` ragged shapes), and accumulate eval metrics on device via **`Metrax` (`google-metrax`)** before a single end-of-eval `jax.device_get`. Never default training loops to `collect_history=True` per-micro-step `jax.device_get` / `float()` syncs (`IDIOM-006`); host-read scalars only every `log_interval_steps`. When CI enables `jax.numpy_dtype_promotion("strict")`, wrap `tx.update(...)` / `optimizer.update(...)` in `with jax.numpy_dtype_promotion("standard"):` because `optax.scale_by_adam` computes `decay ** count` (`float ** int32`).
 - **Single Migration Path (`J-SINGLE-PATH`)**: Retire `nnx.bridge` seams and duplicate wrappers once Linen modules finish migrating (see [jax-engineering-principles.md](../jax-advisor/references/jax-engineering-principles.md)).
 
 ### Cloud Pathways GA, 3-Layer Goodput & RL Fleet Scaling
